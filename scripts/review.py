@@ -327,19 +327,43 @@ def render_inline(text: str, mentions: dict | None = None) -> str:
     return "".join(parts)
 
 
-def media_embed(url: str, kind: str | None = None) -> str:
-    """A playable/lazy media element for a bare CDN URL."""
+def preview_video_src(url: str) -> str:
+    """``url`` with ``#t=0.001`` so a player decodes and paints its first frame.
+
+    Chrome and Safari treat the media fragment as a seek target and show frame one
+    as a poster while preloading metadata only — no black box until Play, and no
+    download of the whole clip. The fragment never reaches the ``href`` of the
+    caption link or the copied message text, which stay byte-for-byte the original.
+    """
+    return url if "#" in url else f"{url}#t=0.001"
+
+
+def media_embed(url: str, kind: str | None = None, *, eager_preview: bool = False) -> str:
+    """A playable media element for a bare CDN URL.
+
+    ``eager_preview`` is for the handful of draft-message cards: enough is
+    preloaded to paint the first frame immediately. The default keeps
+    ``preload="none"`` plus a ``data-lazy-preview`` hook, because an 800-item
+    shortlist must not fire a request per clip on load.
+    """
     kind = kind or media_kind(url)
     href = esc(url)
     expiry = url_expiry(url)
     meta = f'<span class="exp">expires {esc(expiry)}</span>' if expiry else ""
-    # preload="none": a 800-item shortlist must not fire a request per clip on load.
     if kind == "video":
-        inner = f'<video controls preload="none" src="{href}"></video>'
+        if eager_preview:
+            src = esc(preview_video_src(url))
+            inner = f'<video controls playsinline preload="metadata" src="{src}"></video>'
+        else:
+            inner = (
+                f'<video controls playsinline preload="none" data-lazy-preview="1" '
+                f'src="{href}"></video>'
+            )
     elif kind == "audio":
         inner = f'<audio controls preload="none" src="{href}"></audio>'
     elif kind == "image":
-        inner = f'<img loading="lazy" src="{href}" alt="">'
+        loading = "" if eager_preview else ' loading="lazy"'
+        inner = f'<img{loading} src="{href}" alt="">'
     else:
         inner = f'<a href="{href}" target="_blank" rel="noopener">{esc(url)}</a>'
     name = url_path(url).rsplit("/", 1)[-1]
@@ -367,8 +391,14 @@ def standalone_media_urls(text: str | None) -> set[str]:
     }
 
 
-def render_text(text: str | None, mentions: dict | None = None) -> str:
-    """Render message prose: paragraphs, resolved mentions, links and inline media."""
+def render_text(
+    text: str | None, mentions: dict | None = None, *, eager_preview: bool = False
+) -> str:
+    """Render message prose: paragraphs, resolved mentions, links and inline media.
+
+    ``eager_preview`` is passed through to :func:`media_embed` and is set only for
+    draft-message cards, whose few clips should show a first frame straight away.
+    """
     if not text:
         return ""
     blocks: list[str] = []
@@ -377,7 +407,7 @@ def render_text(text: str | None, mentions: dict | None = None) -> str:
             blocks.append('<div class="gap"></div>')
             continue
         if is_standalone_media(line):
-            blocks.append(media_embed(trim_url(line.strip())))
+            blocks.append(media_embed(trim_url(line.strip()), eager_preview=eager_preview))
             continue
         blocks.append(f"<p>{render_inline(line, mentions)}</p>")
     return "\n".join(blocks)
@@ -543,7 +573,7 @@ def draft_cards_html(
   </header>
   <textarea class="msg-editor" id="editor-{index}" data-msg-index="{index}" rows="12"
     spellcheck="false" hidden>{esc(message)}</textarea>
-  <div class="prose" id="prose-{index}">{render_text(message, mentions)}</div>
+  <div class="prose" id="prose-{index}">{render_text(message, mentions, eager_preview=True)}</div>
 </article>"""
         )
     return "\n".join(cards)
@@ -844,15 +874,28 @@ function renderInline(text) {
   parts.push(mdPlain(text.slice(pos)));
   return parts.join("");
 }
-function mediaEmbed(url) {
+function previewVideoSrc(url) {
+  // #t=0.001 makes Chrome and Safari paint the first frame while preloading only
+  // metadata; the caption link and the copied text keep the untouched URL.
+  return url.indexOf("#") === -1 ? url + "#t=0.001" : url;
+}
+function mediaEmbed(url, eagerPreview) {
   const kind = mediaKind(url);
   const href = esc(url);
   const expiry = urlExpiry(url);
   const meta = expiry ? '<span class="exp">expires ' + esc(expiry) + "</span>" : "";
   let inner = '<a href="' + href + '" target="_blank" rel="noopener">' + esc(url) + "</a>";
-  if (kind === "video") inner = '<video controls preload="none" src="' + href + '"></video>';
+  if (kind === "video") {
+    // Draft cards show their first frame at once; shortlist cards stay inert until
+    // scrolled into view, so 800 off-screen clips fire no request on load.
+    inner = eagerPreview
+      ? '<video controls playsinline preload="metadata" src="' + esc(previewVideoSrc(url)) + '"></video>'
+      : '<video controls playsinline preload="none" data-lazy-preview="1" src="' + href + '"></video>';
+  }
   else if (kind === "audio") inner = '<audio controls preload="none" src="' + href + '"></audio>';
-  else if (kind === "image") inner = '<img loading="lazy" src="' + href + '" alt="">';
+  else if (kind === "image") {
+    inner = '<img' + (eagerPreview ? '' : ' loading="lazy"') + ' src="' + href + '" alt="">';
+  }
   const name = urlPath(url).split("/").pop();
   return '<figure class="media">' + inner + '<figcaption><a href="' + href +
     '" target="_blank" rel="noopener">' + esc(name) + "</a> " + meta + "</figcaption></figure>";
@@ -862,11 +905,11 @@ function isStandaloneMedia(line) {
   const match = stripped.match(ANY_URL_RE);
   return !!match && match[0] === stripped && mediaKind(trimUrl(stripped)) !== "link";
 }
-function renderText(text) {
+function renderText(text, eagerPreview) {
   if (!text) return "";
   return String(text).replace(/\\r\\n/g, "\\n").replace(/\\r/g, "\\n").split("\\n").map((line) => {
     if (!line.trim()) return '<div class="gap"></div>';
-    if (isStandaloneMedia(line)) return mediaEmbed(trimUrl(line.trim()));
+    if (isStandaloneMedia(line)) return mediaEmbed(trimUrl(line.trim()), eagerPreview);
     return "<p>" + renderInline(line) + "</p>";
   }).join("\\n");
 }
@@ -908,7 +951,7 @@ function refreshMessage(index) {
   const edited = syncMessageChrome(index);
   store.setEdit(index, edited ? msgValue(index) : null);
   const prose = document.getElementById("prose-" + index);
-  if (prose) prose.innerHTML = renderText(msgValue(index));
+  if (prose) prose.innerHTML = renderText(msgValue(index), true);
 }
 function toggleEditor(index) {
   const editor = msgEditor(index);
@@ -975,6 +1018,29 @@ function applyFilters() {
   });
   const counter = document.getElementById("visible-count");
   if (counter) counter.textContent = visible;
+}
+
+function loadLazyPreview(video) {
+  // Later the first frame is painted, still without fetching the whole clip.
+  delete video.dataset.lazyPreview;
+  video.preload = "metadata";
+  const src = video.getAttribute("src") || "";
+  if (src.indexOf("#") === -1) video.src = src + "#t=0.001";
+  video.load();
+}
+function initLazyPreviews() {
+  const lazy = document.querySelectorAll('video[data-lazy-preview="1"]');
+  if (!lazy.length) return;
+  // Cards hidden by a filter never intersect, so they only load once they show.
+  const observer = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      const video = entry.target;
+      if (!entry.isIntersecting || !video.dataset.lazyPreview) return;
+      // Never interrupt a clip that is already loading or playing.
+      if (video.paused && video.readyState === 0) loadLazyPreview(video);
+    });
+  }, {rootMargin: "200px 0px"});
+  lazy.forEach((video) => observer.observe(video));
 }
 
 function buildExport() {
@@ -1091,6 +1157,7 @@ function boot() {
   });
   refreshCounts();
   applyFilters();
+  initLazyPreviews();
 }
 document.addEventListener("DOMContentLoaded", boot);
 </script>

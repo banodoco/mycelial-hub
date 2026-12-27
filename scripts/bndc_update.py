@@ -1114,6 +1114,10 @@ def error_detail(exc: urllib.error.HTTPError) -> str:
         return ""
 
 
+class PayloadTooLarge(Exception):
+    """Discord answered HTTP 413 (Payload Too Large) for an upload."""
+
+
 def upload_to_stage(
     file_path, channel_id, caption: str = "", token: str | None = None, timeout: float = 120.0
 ) -> dict | None:
@@ -1121,6 +1125,7 @@ def upload_to_stage(
 
     Returns ``{"url", "filename", "message_id", "channel_id", "permalink"}`` for the
     staged message, or ``None`` (with the reason on stderr) when the upload failed.
+    Raises :class:`PayloadTooLarge` on HTTP 413 so callers can re-encode and retry.
     Discord REST v10 is called directly, so no ``brain-of-bndc`` checkout is needed.
     """
     path = Path(file_path)
@@ -1149,6 +1154,10 @@ def upload_to_stage(
             payload = json.loads(response.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
         print(f"stage: Discord API HTTP {exc.code}: {error_detail(exc)}", file=sys.stderr)
+        if exc.code == 413:
+            raise PayloadTooLarge(
+                f"{path.name} refused by Discord with HTTP 413 (Payload Too Large)"
+            ) from exc
         return None
     except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"stage: upload failed: {exc}", file=sys.stderr)
@@ -1166,6 +1175,49 @@ def upload_to_stage(
         "channel_id": str(payload.get("channel_id") or channel_id),
         "permalink": permalink(channel_id, message_id) if message_id is not None else None,
     }
+
+
+STEPDOWN_TIERS_MB = (48.0, 24.0, 9.5)
+"""Retry sizes (MB) when a guild's real cap is below the file Discord just refused."""
+
+
+def stage_file(
+    file_path,
+    channel_id,
+    caption: str = "",
+    token: str | None = None,
+    warnings: list | None = None,
+) -> dict | None:
+    """Upload ``file_path``, re-encoding at each :data:`STEPDOWN_TIERS_MB` tier on HTTP 413.
+
+    The file is offered untouched first, so a boosted guild keeps the full-quality
+    original; every ``413 Payload Too Large`` retries through :func:`transcode_to_fit`
+    at the next tier down until Discord accepts the upload. The accepted copy's
+    ``path`` and ``bytes`` are added to the returned metadata.
+    """
+    warnings = warnings if warnings is not None else []
+    path = Path(file_path)
+    tried: set[tuple[str, int]] = set()
+    for max_mb in (None, *STEPDOWN_TIERS_MB):
+        candidate = path if max_mb is None else transcode_to_fit(path, max_mb, warnings)
+        size = candidate.stat().st_size if candidate.is_file() else 0
+        if (str(candidate), size) in tried:
+            continue  # this tier produced the file Discord already refused; shrink further
+        tried.add((str(candidate), size))
+        try:
+            staged = upload_to_stage(candidate, channel_id, caption, token=token)
+        except PayloadTooLarge:
+            warnings.append(
+                f"{candidate.name} ({size / 1048576:.1f} MB): Discord HTTP 413, stepping down"
+            )
+            continue
+        if staged is None:
+            return None
+        staged["path"] = str(candidate)
+        staged["bytes"] = size
+        return staged
+    warnings.append(f"{path.name}: still too large for Discord after every step-down tier")
+    return None
 
 
 TOKEN_HELP = (
@@ -1206,13 +1258,14 @@ def cmd_stage(args) -> int:
     if not token:
         print(TOKEN_HELP, file=sys.stderr)
         return 2
-    staged = upload_to_stage(target, args.channel_id, args.caption, token=token)
+    staged = stage_file(target, args.channel_id, args.caption, token=token)
     if staged is None:
         return 1
     if args.json:
         print(json.dumps(staged, indent=2, ensure_ascii=False))
         return 0
-    print(f"\nCDN url: {staged['url']}")
+    print(f"\nuploaded: {staged['filename']} ({staged['bytes'] / 1048576:.1f} MB)")
+    print(f"CDN url: {staged['url']}")
     print(f"message: {staged['permalink']}")
     return 0
 
@@ -1338,7 +1391,7 @@ X_STATUS_RE = re.compile(
 FX_API = "https://api.fxtwitter.com/{handle}/status/{tweet_id}"
 VX_API = "https://api.vxtwitter.com/{handle}/status/{tweet_id}"
 USER_AGENT = "bndc-update/1.0 (+https://github.com/banodoco/mycelial-hub)"
-DISCORD_UPLOAD_MB = 10.0  # non-boosted server upload cap — keep --max-mb below it
+DISCORD_UPLOAD_MB = 10.0  # non-boosted server upload cap; boosted guilds take ~100 MB
 
 
 def parse_status_url(url: str) -> tuple[str, str] | None:
@@ -1546,7 +1599,7 @@ def ffprobe_duration(path: Path) -> float | None:
         return None
 
 
-def ffmpeg_fit(path: Path, max_mb: float, warnings: list) -> Path:
+def transcode_to_fit(path: Path, max_mb: float, warnings: list) -> Path:
     """Transcode ``path`` under ``max_mb`` with ffmpeg; return the fitting file.
 
     Returns ``path`` unchanged when it already fits (or when ffmpeg is absent).
@@ -1628,7 +1681,7 @@ def download_tweet_media(tweet: dict, out_dir: Path, max_mb: float, warnings: li
         except (urllib.error.URLError, OSError) as exc:
             warnings.append(f"{url}: {exc}")
             continue
-        fitted = ffmpeg_fit(target, max_mb, warnings) if item.get("kind") == "video" else target
+        fitted = transcode_to_fit(target, max_mb, warnings) if item.get("kind") == "video" else target
         results.append(
             {
                 **item,
@@ -1640,7 +1693,7 @@ def download_tweet_media(tweet: dict, out_dir: Path, max_mb: float, warnings: li
     if not results:
         fallback = download_via_ytdlp(tweet.get("url") or tweet.get("vxtwitter_url"), out_dir, warnings)
         if fallback:
-            fitted = ffmpeg_fit(fallback, max_mb, warnings)
+            fitted = transcode_to_fit(fallback, max_mb, warnings)
             results.append(
                 {
                     "url": fallback.as_uri(),
@@ -1662,8 +1715,9 @@ def stage_tweet_media(
     if not chosen:
         warnings.append(f"{tweet.get('id')}: no media to stage")
         return None
-    staged = upload_to_stage(
-        Path(chosen["path"]), channel_id, caption or tweet.get("vxtwitter_url", ""), token=token
+    staged = stage_file(
+        Path(chosen["path"]), channel_id, caption or tweet.get("vxtwitter_url", ""),
+        token=token, warnings=warnings,
     )
     if staged is None:
         warnings.append(f"{tweet.get('id')}: staging upload failed")
@@ -2249,10 +2303,13 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument(
         "--max-mb",
         type=float,
-        default=9.5,
+        default=95.0,
         help=(
-            "transcode videos exceeding this size "
-            f"(Discord non-boosted cap {DISCORD_UPLOAD_MB:g} MB; default 9.5)"
+            "transcode videos exceeding this size before the first upload; the default "
+            "95.0 keeps HD clips intact on boosted servers (~100 MB), and a Discord HTTP "
+            "413 then steps down through "
+            f"{'/'.join(f'{tier:g}' for tier in STEPDOWN_TIERS_MB)} MB automatically "
+            f"(non-boosted guilds cap at {DISCORD_UPLOAD_MB:g} MB)"
         ),
     )
     fetch.add_argument("--channel-id", type=int, default=int(DEFAULT_STAGING_CHANNEL))

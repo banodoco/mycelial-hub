@@ -895,6 +895,96 @@ class ReviewRenderTests(unittest.TestCase):
         self.assertIn("extra.mp4", html)
         self.assertIn('preload="none"', html)
 
+    def test_draft_video_shows_first_frame_eagerly(self):
+        raw = "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=1&hm=a"
+        still = "https://cdn.discordapp.com/attachments/1/2/pic.png"
+        draft = f"look at this\n{raw}\n\n---\n\n{still}\n"
+        page = self.html_for(draft=draft, items=sample_items())
+        html = review_markup(page)
+        self.assertIn(
+            '<video controls playsinline preload="metadata" '
+            f'src="https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&amp;is=1&amp;hm=a#t=0.001">'
+            "</video>",
+            html,
+        )
+        # Frame one only: the fragment lands on the draft player, never on the feed
+        # card beside it (which waits behind the observer).
+        self.assertEqual(html.count("#t=0.001"), 1)
+        self.assertEqual(html.count('preload="metadata"'), 1)
+        self.assertEqual(html.count('data-lazy-preview="1"'), 1)
+        # The caption link ("Open media") and the raw editor text — what Copy ships —
+        # keep the original URL, fragment-free.
+        self.assertIn(
+            '<figcaption><a href="https://cdn.discordapp.com/attachments/1/2/clip.mp4'
+            '?ex=6b267b11&amp;is=1&amp;hm=a" target="_blank" rel="noopener">clip.mp4</a>',
+            html,
+        )
+        # A draft-card image shows straight away too; feed images still lazy-load.
+        self.assertIn(f'<img src="{still}" alt="">', html)
+        self.assertNotIn(f'<img loading="lazy" src="{still}"', html)
+        editors = re.findall(r'<textarea class="msg-editor"[^>]*>(.*?)</textarea>', page, re.S)
+        self.assertEqual([html_unescape(e) for e in editors], [f"look at this\n{raw}", still])
+        self.assertNotIn("#t=0.001", html_unescape(editors[0]))
+
+    def test_shortlist_videos_stay_lazy_until_scrolled_into_view(self):
+        items = sample_items()
+        items["items"] = [
+            {
+                "message_id": 900000000000100000 + index,
+                "channel_name": "minimax_h3_gens",
+                "short_name": "WAS",
+                "content": f"clip {index}\nhttps://cdn.discordapp.com/attachments/1/2/c{index}.mp4?ex=6b267b11",
+                "media": [
+                    {
+                        "url": f"https://cdn.discordapp.com/attachments/1/2/c{index}.mp4?ex=6b267b11",
+                        "kind": "video",
+                    }
+                ],
+                "shortlist": True,
+                "shortlist_reason": "Pom reacted",
+                "sources": ["pom_reacted"],
+                "privacy": {"status": "allowed"},
+            }
+            for index in range(800)
+        ]
+        html = review_markup(self.html_for(items=items))
+        self.assertEqual(html.count("<video controls"), 800)
+        # Nothing is eager on load: no metadata preload, no fragment, every player
+        # waits behind the observer hook.
+        self.assertEqual(html.count('data-lazy-preview="1"'), 800)
+        self.assertEqual(html.count('preload="none"'), 800)
+        self.assertNotIn("preload=\"metadata\"", html)
+        self.assertNotIn("#t=0.001", html)
+        self.assertIn('class="card item"', html)
+        # Feed images keep their own lazy hint instead of loading on sight.
+        items["items"][0]["media"].append(
+            {"url": "https://cdn.discordapp.com/attachments/1/2/pic.png", "kind": "image"}
+        )
+        self.assertIn(
+            '<img loading="lazy" src="https://cdn.discordapp.com/attachments/1/2/pic.png" alt="">',
+            review_markup(self.html_for(items=items)),
+        )
+
+    def test_rendered_page_inline_script_passes_node_check(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        rendered = (
+            Path(__file__).resolve().parents[1] / ".local" / "2026-12-27" / "review.html"
+        )
+        if not rendered.is_file():
+            self.skipTest(f"{rendered} is not rendered yet")
+        page = rendered.read_text(encoding="utf-8")
+        script = re.search(r"<script>\n(.*?)\n</script>", page, re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            script_file = Path(tmp) / "review.js"
+            script_file.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [node, "--check", str(script_file)], capture_output=True, text=True, check=False
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("IntersectionObserver", script)
+
     def test_prose_content_is_not_double_escaped(self):
         items = sample_items()
         items["items"][0]["content"] = "a & b < c > d"
@@ -1728,6 +1818,78 @@ class UploadToStageTests(unittest.TestCase):
         self.assertIsNone(staged)
         self.assertIn("403", err.getvalue())
 
+    def _raise_413(self, request, timeout=None):
+        raise bu.urllib.error.HTTPError(
+            request.full_url, 413, "Payload Too Large", {}, io.BytesIO(b"too big")
+        )
+
+    def test_http_413_steps_down_and_retries_until_discord_accepts(self):
+        requests = []
+
+        def fake_urlopen(request, timeout=None):
+            requests.append(request)
+            if len(requests) == 1:
+                self._raise_413(request)
+            return FakeResponse({
+                "id": "777",
+                "channel_id": "1320120559425818655",
+                "attachments": [{"url": "https://cdn.discordapp.com/attachments/1/2/clip_fit.mp4",
+                                 "filename": "clip_fit.mp4"}],
+            })
+
+        tiers = []
+
+        def fake_transcode(path, max_mb, warnings):
+            tiers.append(max_mb)
+            smaller = path.with_name(f"{path.stem}-{max_mb:g}{path.suffix}")
+            smaller.write_bytes(b"x" * 1000)
+            return smaller
+
+        with mock.patch.object(bu.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with mock.patch.object(bu, "transcode_to_fit", side_effect=fake_transcode):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    staged = bu.stage_file(
+                        self.file, 1320120559425818655, "caption", token="tok"
+                    )
+
+        self.assertEqual(tiers, [48.0])  # the top tier already fit
+        self.assertEqual(len(requests), 2)  # original, then the shrunken retry
+        self.assertEqual(staged["filename"], "clip_fit.mp4")
+        self.assertEqual(staged["message_id"], "777")
+        self.assertEqual(staged["bytes"], 1000)
+
+    def test_http_413_walks_every_tier_before_giving_up(self):
+        tiers = []
+
+        def fake_transcode(path, max_mb, warnings):
+            tiers.append(max_mb)
+            smaller = path.with_name(f"{path.stem}-{max_mb:g}{path.suffix}")
+            smaller.write_bytes(b"x" * int(max_mb))
+            return smaller
+
+        warnings = []
+        with mock.patch.object(bu.urllib.request, "urlopen", side_effect=self._raise_413):
+            with mock.patch.object(bu, "transcode_to_fit", side_effect=fake_transcode):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    staged = bu.stage_file(self.file, 1, token="tok", warnings=warnings)
+
+        self.assertIsNone(staged)
+        self.assertEqual(tiers, [48.0, 24.0, 9.5])
+        self.assertTrue(any("still too large" in w for w in warnings))
+
+    def test_non_413_http_error_is_not_retried(self):
+        def forbidden(request, timeout=None):
+            raise bu.urllib.error.HTTPError(
+                request.full_url, 403, "Forbidden", {}, io.BytesIO(b"nope")
+            )
+
+        with mock.patch.object(bu.urllib.request, "urlopen", side_effect=forbidden):
+            with mock.patch.object(bu, "transcode_to_fit") as fit:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    staged = bu.stage_file(self.file, 1, token="tok")
+        self.assertIsNone(staged)
+        fit.assert_not_called()
+
     def test_missing_file_is_a_clean_error(self):
         with self.assertRaises(SystemExit):
             bu.upload_to_stage(Path(self._tmp.name) / "nope.mp4", 1, token="tok")
@@ -1807,6 +1969,14 @@ class FetchXStageTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         payload = json.loads(out)
         self.assertEqual(payload["staged"]["message_id"], "777")
+
+    def test_default_max_mb_keeps_hd_clips(self):
+        args = bu.build_parser().parse_args(
+            ["fetch-x", "https://x.com/kentskooking/status/2136374875509895171"]
+        )
+        self.assertEqual(args.max_mb, 95.0)
+        # Still inside the boosted-server ceiling: no needless crush of a 56 MB clip.
+        self.assertLess(args.max_mb, 100.0)
 
 
 class RefreshTests(unittest.TestCase):
