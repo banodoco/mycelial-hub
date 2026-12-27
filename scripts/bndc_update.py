@@ -16,6 +16,8 @@ stage          Upload a new visual to the staging channel via the BNDC bot repo.
 refresh        Renew Discord CDN URLs (bot repo if available, else ``hivemind``).
 render         Delegate to ``scripts/review.py``.
 validate       Enforce length, placeholder, repeat-ping, privacy and URL rules.
+fetch-x        Fetch X/Twitter metadata + media (fxtwitter/vxtwitter); optionally stage.
+creator-posts  List one creator's recent Discord posts with media and permalinks.
 
 Run folder layout (gitignored ``.local/<YYYY-MM-DD>/``)::
 
@@ -786,26 +788,33 @@ def bot_tools(repo: Path | None) -> Path | None:
     return tools if tools.is_file() else None
 
 
-def cmd_stage(args) -> int:
+def upload_to_stage(target: Path, channel_id, caption: str = "") -> str | None:
+    """Upload ``target`` with the BNDC bot; return the first CDN URL, or ``None``."""
     repo = bot_repo(required=True)
     tools = bot_tools(repo)
     if tools is None:
         raise SystemExit(f"{repo}/scripts/discord_tools.py not found")
-    target = Path(args.file)
-    if not target.is_file():
-        raise SystemExit(f"no such file: {target}")
-    command = [sys.executable, str(tools), "api-upload", str(args.channel_id), str(target)]
-    if args.caption:
-        command += ["--caption", args.caption]
+    command = [sys.executable, str(tools), "api-upload", str(channel_id), str(target)]
+    if caption:
+        command += ["--caption", caption]
     result = subprocess.run(command, capture_output=True, text=True)
     sys.stdout.write(result.stdout)
     sys.stderr.write(result.stderr)
     if result.returncode != 0:
         print(f"stage failed (exit {result.returncode})", file=sys.stderr)
-        return result.returncode
+        return None
     urls = [url.rstrip(".,") for url in re.findall(r"https?://\S+", result.stdout)]
-    if urls:
-        print(f"\nCDN url: {urls[0]}")
+    return urls[0] if urls else None
+
+
+def cmd_stage(args) -> int:
+    target = Path(args.file)
+    if not target.is_file():
+        raise SystemExit(f"no such file: {target}")
+    url = upload_to_stage(target, args.channel_id, args.caption)
+    if url is None:
+        return 1
+    print(f"\nCDN url: {url}")
     return 0
 
 
@@ -904,6 +913,547 @@ def cmd_refresh(args) -> int:
             )
         print(f"\nsource: {source}")
         print(f"earliest expiry: {earliest or 'unknown'}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# x.com / twitter status fetching
+# --------------------------------------------------------------------------- #
+
+X_STATUS_RE = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com|vxtwitter\.com|fxtwitter\.com)"
+    r"/(?P<handle>[A-Za-z0-9_]{1,20})/status(?:es)?/(?P<id>\d{5,})",
+    re.IGNORECASE,
+)
+FX_API = "https://api.fxtwitter.com/{handle}/status/{tweet_id}"
+VX_API = "https://api.vxtwitter.com/{handle}/status/{tweet_id}"
+USER_AGENT = "bndc-update/1.0 (+https://github.com/banodoco/mycelial-hub)"
+DISCORD_UPLOAD_MB = 10.0  # non-boosted server upload cap — keep --max-mb below it
+
+
+def parse_status_url(url: str) -> tuple[str, str] | None:
+    """``(handle, tweet_id)`` from any supported status URL, else ``None``."""
+    match = X_STATUS_RE.search(str(url or ""))
+    if not match:
+        return None
+    return match.group("handle"), match.group("id")
+
+
+def vxtwitter_url_for(handle: str, tweet_id: str) -> str:
+    """The durable, embed-friendly mirror of a status URL."""
+    return f"https://vxtwitter.com/{handle}/status/{tweet_id}"
+
+
+def status_api_urls(handle: str, tweet_id: str) -> list[str]:
+    """Public JSON endpoints in preference order (fxtwitter, then vxtwitter)."""
+    return [
+        FX_API.format(handle=handle, tweet_id=tweet_id),
+        VX_API.format(handle=handle, tweet_id=tweet_id),
+    ]
+
+
+def extract_links(text: str | None) -> list[str]:
+    """Every URL in ``text``, trimmed and de-duplicated, in first-seen order."""
+    found: list[str] = []
+    for raw in review.ANY_URL_RE.findall(text or ""):
+        url = review.trim_url(raw)
+        if url and url not in found:
+            found.append(url)
+    return found
+
+
+def _bitrate(entry: dict) -> int:
+    try:
+        return int((entry or {}).get("bitrate") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def best_video_url(item: dict) -> str | None:
+    """Highest-bitrate ``mp4`` variant for one media item, else its own ``url``."""
+    item = item or {}
+    candidates: list[tuple[int, str]] = []
+    for key in ("variants", "formats"):
+        for entry in item.get(key) or []:
+            url = (entry or {}).get("url")
+            if not url:
+                continue
+            marker = str(entry.get("container") or entry.get("content_type") or "").lower()
+            if "m3u8" in marker or "mpegurl" in marker:
+                continue  # HLS playlist, not a direct download
+            candidates.append((_bitrate(entry), url))
+    if candidates:
+        return max(candidates, key=lambda pair: pair[0])[1]
+    return item.get("url")
+
+
+def normalize_fx(payload, handle: str, tweet_id: str) -> dict | None:
+    """Normalise an ``api.fxtwitter.com`` response, or ``None`` when unusable."""
+    tweet = (payload or {}).get("tweet") if isinstance(payload, dict) else None
+    if not isinstance(tweet, dict):
+        return None
+    author = tweet.get("author") or {}
+    links = extract_links(tweet.get("text"))
+    for facet in tweet.get("facets") or []:
+        replacement = (facet or {}).get("replacement")
+        if replacement and replacement not in links:
+            links.append(replacement)
+    media: list[dict] = []
+    for item in (tweet.get("media") or {}).get("all") or []:
+        item = item or {}
+        kind = {"video": "video", "gif": "video", "photo": "image"}.get(
+            str(item.get("type") or "").lower(), "link"
+        )
+        url = best_video_url(item) if kind == "video" else item.get("url")
+        if not url:
+            continue
+        media.append(
+            {
+                "url": url,
+                "kind": kind,
+                "width": item.get("width"),
+                "height": item.get("height"),
+                "duration": item.get("duration"),
+            }
+        )
+    return {
+        "id": str(tweet.get("id") or tweet_id),
+        "source": "fxtwitter",
+        "url": tweet.get("url") or f"https://x.com/{handle}/status/{tweet_id}",
+        "vxtwitter_url": vxtwitter_url_for(author.get("screen_name") or handle, tweet_id),
+        "author": {
+            "name": author.get("name"),
+            "handle": author.get("screen_name") or handle,
+            "url": author.get("url"),
+        },
+        "text": tweet.get("text") or "",
+        "created_at": tweet.get("created_at"),
+        "created_timestamp": tweet.get("created_timestamp"),
+        "links": links,
+        "media": media,
+    }
+
+
+def normalize_vx(payload, handle: str, tweet_id: str) -> dict | None:
+    """Normalise an ``api.vxtwitter.com`` response, or ``None`` when unusable."""
+    if not isinstance(payload, dict) or ("text" not in payload and "tweetURL" not in payload):
+        return None
+    media: list[dict] = []
+    for item in payload.get("media_extended") or []:
+        item = item or {}
+        url = item.get("url")
+        if not url:
+            continue
+        kind = {"video": "video", "gif": "video", "image": "image", "photo": "image"}.get(
+            str(item.get("type") or "").lower(), review.media_kind(url)
+        )
+        media.append(
+            {
+                "url": url,
+                "kind": kind,
+                "width": item.get("width"),
+                "height": item.get("height"),
+                "duration": item.get("duration"),
+            }
+        )
+    if not media:
+        for url in payload.get("mediaURLs") or []:
+            if url:
+                media.append({"url": url, "kind": review.media_kind(url)})
+    screen_name = payload.get("user_screen_name") or handle
+    return {
+        "id": str(payload.get("tweetID") or tweet_id),
+        "source": "vxtwitter",
+        "url": payload.get("tweetURL") or f"https://x.com/{screen_name}/status/{tweet_id}",
+        "vxtwitter_url": vxtwitter_url_for(screen_name, tweet_id),
+        "author": {
+            "name": payload.get("user_name"),
+            "handle": screen_name,
+            "url": f"https://x.com/{screen_name}",
+        },
+        "text": payload.get("text") or "",
+        "created_at": payload.get("date"),
+        "created_timestamp": payload.get("date_epoch"),
+        "links": extract_links(payload.get("text")),
+        "media": media,
+    }
+
+
+def fetch_tweet(handle: str, tweet_id: str, timeout: float = 30.0) -> dict:
+    """Fetch one status via fxtwitter, falling back to vxtwitter."""
+    attempts = [
+        (status_api_urls(handle, tweet_id)[0], normalize_fx),
+        (status_api_urls(handle, tweet_id)[1], normalize_vx),
+    ]
+    errors: list[str] = []
+    for url, normalizer in attempts:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8") or "{}")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            errors.append(f"{url}: {exc}")
+            continue
+        tweet = normalizer(payload, handle, tweet_id)
+        if tweet:
+            return tweet
+        errors.append(f"{url}: unexpected payload shape")
+    raise SystemExit("Could not fetch the post:\n" + "\n".join(f"  {e}" for e in errors))
+
+
+def media_filename(tweet_id: str, index: int, url: str, kind: str) -> str:
+    tail = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1]
+    ext = tail.rsplit(".", 1)[-1].lower() if "." in tail else ""
+    if not ext or len(ext) > 5 or not ext.isalnum():
+        ext = "mp4" if kind == "video" else "jpg"
+    return f"{tweet_id}_{index}.{ext}"
+
+
+def download_file(url: str, target: Path, timeout: float = 180.0) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as handle:
+        shutil.copyfileobj(response, handle)
+    return target
+
+
+def ffprobe_duration(path: Path) -> float | None:
+    if not shutil.which("ffprobe"):
+        return None
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=nw=1:nk=1", str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        return float(result.stdout.strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def ffmpeg_fit(path: Path, max_mb: float, warnings: list) -> Path:
+    """Transcode ``path`` under ``max_mb`` with ffmpeg; return the fitting file.
+
+    Returns ``path`` unchanged when it already fits (or when ffmpeg is absent).
+    """
+    limit = int(max_mb * 1024 * 1024)
+    size = path.stat().st_size
+    if size <= limit:
+        return path
+    if not shutil.which("ffmpeg"):
+        warnings.append(
+            f"{path.name} is {size / 1048576:.1f} MB (> {max_mb} MB) and ffmpeg is not installed"
+        )
+        return path
+    duration = ffprobe_duration(path)
+    out = path.with_name(f"{path.stem}_fit{path.suffix or '.mp4'}")
+    best: Path | None = None
+    # -fs stops a packet *after* its value, so a single pass is only approximate;
+    # verify and tighten the bitrate budget until the file genuinely fits.
+    for factor in (0.8, 0.5, 0.3):
+        command = [
+            "ffmpeg", "-y", "-loglevel", "error", "-i", str(path),
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        ]
+        if duration and duration > 0:
+            video_kbps = max(int((limit * 8 * factor / duration - 96000) / 1000), 100)
+            command += [
+                "-b:v", f"{video_kbps}k",
+                "-maxrate", f"{video_kbps}k",
+                "-bufsize", f"{video_kbps * 2}k",
+            ]
+        else:
+            command += ["-crf", "32"]
+        command += [
+            "-c:a", "aac", "-b:a", "96k",
+            "-fs", str(int(limit * 0.97)),
+            "-movflags", "+faststart",
+            str(out),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0 or not out.is_file():
+            warnings.append(f"ffmpeg failed for {path.name}: {result.stderr.strip()[:200]}")
+            return path
+        best = out
+        if out.stat().st_size <= limit:
+            return out
+    warnings.append(f"{path.name}: ffmpeg output still exceeds {max_mb} MB after retries")
+    return best or path
+
+
+def download_via_ytdlp(tweet_url: str, out_dir: Path, warnings: list) -> Path | None:
+    """Last-resort media fetch with ``yt-dlp`` when the direct CDN URL is unusable."""
+    if not shutil.which("yt-dlp"):
+        return None
+    before = set(out_dir.glob("*")) if out_dir.is_dir() else set()
+    result = subprocess.run(
+        ["yt-dlp", "--no-playlist", "-o", str(out_dir / "%(id)s.%(ext)s"), tweet_url],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        warnings.append(f"yt-dlp failed: {result.stderr.strip()[:200]}")
+        return None
+    fresh = [p for p in sorted(out_dir.glob("*")) if p not in before and p.is_file()]
+    return fresh[-1] if fresh else None
+
+
+def download_tweet_media(tweet: dict, out_dir: Path, max_mb: float, warnings: list) -> list[dict]:
+    """Download every media item into ``out_dir``, fitting videos under ``max_mb``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results: list[dict] = []
+    for index, item in enumerate(tweet.get("media") or [], 1):
+        url = item.get("url")
+        if not url:
+            continue
+        target = out_dir / media_filename(str(tweet.get("id") or "tweet"), index, url, item.get("kind") or "link")
+        try:
+            if not (target.exists() and target.stat().st_size > 0):
+                download_file(url, target)
+        except (urllib.error.URLError, OSError) as exc:
+            warnings.append(f"{url}: {exc}")
+            continue
+        fitted = ffmpeg_fit(target, max_mb, warnings) if item.get("kind") == "video" else target
+        results.append(
+            {
+                **item,
+                "path": str(fitted),
+                "download": str(target),
+                "bytes": fitted.stat().st_size,
+            }
+        )
+    if not results:
+        fallback = download_via_ytdlp(tweet.get("url") or tweet.get("vxtwitter_url"), out_dir, warnings)
+        if fallback:
+            fitted = ffmpeg_fit(fallback, max_mb, warnings)
+            results.append(
+                {
+                    "url": fallback.as_uri(),
+                    "kind": "video",
+                    "path": str(fitted),
+                    "download": str(fallback),
+                    "bytes": fitted.stat().st_size,
+                }
+            )
+    return results
+
+
+def stage_tweet_media(tweet: dict, channel_id: int, caption: str, warnings: list) -> str | None:
+    """Upload the tweet's primary (prefer video) media to the staging channel."""
+    files = tweet.get("files") or []
+    chosen = next((f for f in files if f.get("kind") == "video"), files[0] if files else None)
+    if not chosen:
+        warnings.append(f"{tweet.get('id')}: no media to stage")
+        return None
+    url = upload_to_stage(Path(chosen["path"]), channel_id, caption or tweet.get("vxtwitter_url", ""))
+    if url is None:
+        warnings.append(f"{tweet.get('id')}: staging upload failed")
+    return url
+
+
+def render_tweet(tweet: dict) -> str:
+    """Human-readable block for one fetched post."""
+    author = tweet.get("author") or {}
+    out = [
+        f"{author.get('name') or '?'} (@{author.get('handle') or '?'}) · {tweet.get('created_at') or '?'}",
+        f"  {tweet.get('vxtwitter_url')}",
+    ]
+    snippet = (tweet.get("text") or "").strip().replace("\n", " ")
+    if snippet:
+        out.append(f"  {snippet[:280]}{'…' if len(snippet) > 280 else ''}")
+    if tweet.get("links"):
+        out.append("  links:")
+        out += [f"    - {link}" for link in tweet["links"]]
+    if tweet.get("media"):
+        out.append("  media:")
+        out += [f"    - [{m['kind']}] {m['url']}" for m in tweet["media"]]
+    for entry in tweet.get("files") or []:
+        out.append(f"  file: {entry['path']} ({entry['bytes'] / 1048576:.1f} MB)")
+    if tweet.get("staged"):
+        out.append(f"  staged: {tweet['staged']}")
+    return "\n".join(out)
+
+
+def cmd_fetch_x(args) -> int:
+    warnings: list[str] = []
+    parsed: list[tuple[str, str]] = []
+    for url in args.urls:
+        found = parse_status_url(url)
+        if found:
+            parsed.append(found)
+        else:
+            warnings.append(f"{url}: not a supported x.com/twitter status URL")
+    if not parsed:
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        print("no valid status URLs given", file=sys.stderr)
+        return 2
+
+    out_dir = (
+        Path(args.out_dir)
+        if args.out_dir
+        else Path(".local") / datetime.now(timezone.utc).strftime("%Y-%m-%d") / "media"
+    )
+    tweets: list[dict] = []
+    for handle, tweet_id in parsed:
+        tweet = fetch_tweet(handle, tweet_id)
+        if args.download or args.stage:
+            tweet["files"] = download_tweet_media(tweet, out_dir, args.max_mb, warnings)
+        if args.stage:
+            tweet["staged"] = stage_tweet_media(tweet, args.channel_id, args.caption, warnings)
+        tweets.append(tweet)
+
+    if args.json:
+        payload = tweets[0] if len(tweets) == 1 else tweets
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for index, tweet in enumerate(tweets):
+            if index:
+                print()
+            print(render_tweet(tweet))
+        if any(t.get("files") for t in tweets):
+            print(f"\nmedia dir: {out_dir}")
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# creator-posts
+# --------------------------------------------------------------------------- #
+
+
+def creator_posts_since(days: int, now: datetime | None = None) -> str:
+    """UTC ISO-8601 start of the ``days``-long window ending at ``now``."""
+    moment = now or datetime.now(timezone.utc)
+    return iso_utc(moment - timedelta(days=days))
+
+
+def creator_posts_params(member_id, since: str, limit: int) -> dict:
+    """PostgREST query for one creator's posts, newest first."""
+    return {
+        "select": MESSAGE_COLUMNS,
+        "author_id": f"eq.{member_id}",
+        "created_at": f"gte.{since}",
+        "is_deleted": "is.false",
+        "order": "created_at.desc",
+        "limit": limit,
+    }
+
+
+def shape_creator_post(row: dict, channel_name: str | None) -> dict:
+    """Normalise a ``discord_messages`` row into a scannable post record."""
+    content = row.get("content") or ""
+    media: list[dict] = []
+    for link in extract_links(content):
+        media.append({"url": link, "kind": review.media_kind(link)})
+    for attachment in row.get("attachments") or []:
+        url = (attachment or {}).get("url")
+        if url and not any(m["url"] == url for m in media):
+            media.append({"url": url, "kind": review.media_kind(url)})
+    try:
+        reactions = int(row.get("reaction_count") or 0)
+    except (TypeError, ValueError):
+        reactions = 0
+    return {
+        "message_id": row.get("message_id"),
+        "channel_id": row.get("channel_id"),
+        "channel_name": channel_name or str(row.get("channel_id")),
+        "created_at": row.get("created_at") or "",
+        "reaction_count": reactions,
+        "permalink": permalink(row.get("channel_id"), row.get("message_id")),
+        "content": content,
+        "media": media,
+    }
+
+
+def filter_creator_posts(posts: list[dict], media_only: bool = False) -> list[dict]:
+    """Keep only posts carrying media when ``media_only`` is set."""
+    return [post for post in posts if post.get("media")] if media_only else list(posts)
+
+
+def render_creator_post(post: dict) -> str:
+    media = " ".join(f"[{m['kind']}]" for m in post["media"]) or "—"
+    snippet = (post.get("content") or "").strip().replace("\n", " ")
+    line = (
+        f"  {post['created_at']}  #{post['channel_name']}  "
+        f"{post['reaction_count']}★  {media}"
+    )
+    out = [line, f"    {post['permalink']}"]
+    if snippet:
+        out.append(f"    {snippet[:200]}{'…' if len(snippet) > 200 else ''}")
+    return "\n".join(out)
+
+
+def cmd_creator_posts(args) -> int:
+    warnings: list[str] = []
+    hive = hive_from_env()
+    try:
+        row = lookup_member(hive, args.query, warnings)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        warnings.append(f"{args.query}: {exc}")
+        row = None
+    member = member_result(args.query, row)
+    if not member["member_id"]:
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        print(f"no member matched {args.query!r}", file=sys.stderr)
+        return 1
+
+    since = creator_posts_since(args.days)
+    rows = hive.try_get(
+        "discord_messages",
+        creator_posts_params(member["member_id"], since, args.limit),
+        warnings,
+        "discord_messages",
+    )
+    channel_ids = sorted({str(r.get("channel_id")) for r in rows if r.get("channel_id")})
+    channel_map: dict[str, str] = {}
+    if channel_ids:
+        channel_rows = hive.try_get(
+            "discord_channels",
+            {"select": "channel_id,channel_name", "channel_id": f"in.({','.join(channel_ids)})"},
+            warnings,
+            "discord_channels",
+        )
+        channel_map = {
+            str(r.get("channel_id")): r.get("channel_name") or str(r.get("channel_id"))
+            for r in channel_rows
+        }
+    posts = [
+        shape_creator_post(row, channel_map.get(str(row.get("channel_id"))))
+        for row in rows
+        if row.get("message_id") is not None
+    ]
+    posts = filter_creator_posts(posts, media_only=args.media_only)
+
+    payload = {
+        "query": args.query,
+        "member": member,
+        "since": since,
+        "days": args.days,
+        "media_only": args.media_only,
+        "count": len(posts),
+        "warnings": warnings,
+        "posts": posts,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"{member['display_name'] or member['username']} ({member['member_id']}) · "
+            f"privacy {member['status']}"
+        )
+        print(f"since {since} · {len(posts)} post(s)")
+        for post in posts:
+            print(render_creator_post(post))
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
     return 0
 
 
@@ -1077,6 +1627,35 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument("message_ids", nargs="+")
     refresh.add_argument("--json", action="store_true")
     refresh.set_defaults(func=cmd_refresh)
+
+    fetch = subparsers.add_parser("fetch-x", help="fetch X/Twitter metadata and media")
+    fetch.add_argument(
+        "urls", nargs="+", help="x.com / twitter.com / vxtwitter.com / fxtwitter.com status URLs"
+    )
+    fetch.add_argument("--out-dir", help="media folder (default .local/<YYYY-MM-DD>/media)")
+    fetch.add_argument("--download", action="store_true", help="download media (no staging)")
+    fetch.add_argument("--stage", action="store_true", help="download and stage media to the channel")
+    fetch.add_argument(
+        "--max-mb",
+        type=float,
+        default=9.5,
+        help=(
+            "transcode videos exceeding this size "
+            f"(Discord non-boosted cap {DISCORD_UPLOAD_MB:g} MB; default 9.5)"
+        ),
+    )
+    fetch.add_argument("--channel-id", type=int, default=int(DEFAULT_STAGING_CHANNEL))
+    fetch.add_argument("--caption", default="", help="caption for the staged upload")
+    fetch.add_argument("--json", action="store_true")
+    fetch.set_defaults(func=cmd_fetch_x)
+
+    creator = subparsers.add_parser("creator-posts", help="recent posts by one creator")
+    creator.add_argument("query", help="member id, username or display name")
+    creator.add_argument("--days", type=int, default=14, help="window length in days (default 14)")
+    creator.add_argument("--media-only", action="store_true", help="only posts carrying media")
+    creator.add_argument("--limit", type=int, default=25, help="max posts (default 25)")
+    creator.add_argument("--json", action="store_true")
+    creator.set_defaults(func=cmd_creator_posts)
 
     render = subparsers.add_parser("render", help="regenerate review.html")
     render.add_argument("run_dir")

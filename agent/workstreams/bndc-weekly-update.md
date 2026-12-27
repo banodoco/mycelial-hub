@@ -34,6 +34,9 @@ raw member ID or expiring CDN URL anywhere. Plus at most a few crisp proposed ed
 - `hivemind` (read-only reactions and history) and the `scripts/bndc_update.py` toolkit.
 - Peter's own dictation, links and picks, whichever entry path is in play.
 
+Optional helpers when present: `ffmpeg`/`ffprobe` (transcode oversized media to fit the upload cap) and
+`yt-dlp` (last-resort media download). The toolkit works without them.
+
 ## Procedure
 
 Run from the workspace root. Committed `formats/*` and `channels/*` are **read-only**; every artefact this
@@ -54,12 +57,17 @@ python3 scripts/bndc_update.py diff-last --limit 15
 default when he has already decided what the post is about.
 
 1. Verify every name, fact and permission: `check-members` for people, `hivemind` for the underlying
-   message and its reactions. Anything unresolved is `unverified` and does not go in.
+   message and its reactions. Anything unresolved is `unverified` and does not go in. To find a specific
+   creator's recent posts (across every channel) instead of browsing week by week, use
+   `creator-posts <id-or-name> --days 14 --media-only`.
 2. Draft into `.local/<YYYY-MM-DD>/draft.md` in his voice, one idea per message, separated by `---`.
 3. Render `review.html` early so he can read it while you keep working:
    `python3 scripts/review.py .local/<YYYY-MM-DD>`.
 4. Produce or fetch the visuals and stage the new ones to the public staging channel `#sub_test_1`:
-   `python3 scripts/bndc_update.py stage <file> --caption "..."`.
+   `python3 scripts/bndc_update.py stage <file> --caption "..."`. For media that lives on X, pull the
+   metadata and media in one step — `fetch-x <status-url>` prints the `vxtwitter_url` and media URLs, and
+   `fetch-x <status-url> --stage` downloads the best MP4 (transcoding under `--max-mb` when needed) and
+   uploads it, returning the fresh Discord CDN URL.
 5. `refresh` the staged message IDs and `validate` the run, then hand Peter the rendered cards to **Copy
    1…N** and post himself.
 

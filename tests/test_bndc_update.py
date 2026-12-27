@@ -594,7 +594,10 @@ class CliTests(unittest.TestCase):
     def test_help_lists_every_subcommand(self):
         parser = bu.build_parser()
         text = parser.format_help()
-        for command in ("collect", "check-members", "diff-last", "stage", "refresh", "render", "validate"):
+        for command in (
+            "collect", "check-members", "diff-last", "stage", "refresh",
+            "fetch-x", "creator-posts", "render", "validate",
+        ):
             self.assertIn(command, text)
 
     def test_no_embedded_secrets_or_personal_paths(self):
@@ -605,6 +608,226 @@ class CliTests(unittest.TestCase):
         review_source = (SCRIPTS / "review.py").read_text(encoding="utf-8")
         self.assertNotIn("/Users/peteromalley", review_source)
         self.assertNotIn("sb_publishable_", review_source)
+
+
+# --------------------------------------------------------------------------- #
+# fetch-x: URL parsing
+# --------------------------------------------------------------------------- #
+
+
+class StatusUrlTests(unittest.TestCase):
+    def test_parses_every_supported_host(self):
+        tweet_id = "2136696213718090081"
+        for host in (
+            "https://x.com/Alissonerdx/status/2136696213718090081",
+            "https://twitter.com/Alissonerdx/status/2136696213718090081",
+            "https://vxtwitter.com/Alissonerdx/status/2136696213718090081",
+            "https://fxtwitter.com/Alissonerdx/status/2136696213718090081",
+            "https://mobile.twitter.com/Alissonerdx/status/2136696213718090081",
+            "https://www.x.com/Alissonerdx/statuses/2136696213718090081",
+        ):
+            self.assertEqual(bu.parse_status_url(host), ("Alissonerdx", tweet_id))
+
+    def test_rejects_non_status_urls(self):
+        for bad in ("https://x.com/Alissonerdx", "https://example.com/a/status/12345", "", None):
+            self.assertIsNone(bu.parse_status_url(bad))
+
+    def test_vxtwitter_url_and_endpoint_order(self):
+        self.assertEqual(
+            bu.vxtwitter_url_for("Alissonerdx", "123"),
+            "https://vxtwitter.com/Alissonerdx/status/123",
+        )
+        urls = bu.status_api_urls("Alissonerdx", "123")
+        self.assertTrue(urls[0].startswith("https://api.fxtwitter.com/"))
+        self.assertTrue(urls[1].startswith("https://api.vxtwitter.com/"))
+
+
+# --------------------------------------------------------------------------- #
+# fetch-x: payload normalisation
+# --------------------------------------------------------------------------- #
+
+FX_PAYLOAD = {
+    "code": 200,
+    "message": "OK",
+    "tweet": {
+        "url": "https://x.com/Alissonerdx/status/2136696213718090081",
+        "id": "2136696213718090081",
+        "text": "Motion Transfer v2.0 for MiniMax H3\nModel: https://huggingface.co/Alissonerdx/Minimax-H3",
+        "created_at": "Sat Dec 26 05:30:49 +0000 2026",
+        "created_timestamp": 1798263049,
+        "author": {
+            "name": "NRDX",
+            "screen_name": "Alissonerdx",
+            "url": "https://x.com/Alissonerdx",
+        },
+        "facets": [
+            {
+                "type": "url",
+                "original": "https://t.co/abc",
+                "replacement": "https://buymeacoffee.com/nrdx",
+            }
+        ],
+        "media": {
+            "all": [
+                {
+                    "id": "2136696037016231936",
+                    "url": "https://video.twimg.com/amplify_video/1/vid/avc1/1920x1080/hi.mp4?tag=29",
+                    "type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "duration": 70,
+                    "variants": [
+                        {
+                            "url": "https://video.twimg.com/amplify_video/1/vid/avc1/480x270/lo.mp4",
+                            "bitrate": 256000,
+                            "content_type": "video/mp4",
+                        },
+                        {
+                            "url": "https://video.twimg.com/amplify_video/1/vid/avc1/1920x1080/hi.mp4?tag=29",
+                            "bitrate": 10368000,
+                            "content_type": "video/mp4",
+                        },
+                    ],
+                }
+            ]
+        },
+    },
+}
+
+VX_PAYLOAD = {
+    "user_name": "NRDX",
+    "user_screen_name": "Alissonerdx",
+    "date": "Sat Dec 26 05:30:49 +0000 2026",
+    "tweetURL": "https://twitter.com/Alissonerdx/status/2136696213718090081",
+    "tweetID": "2136696213718090081",
+    "text": "Motion Transfer v2.0 https://huggingface.co/Alissonerdx/Minimax-H3",
+    "mediaURLs": ["https://video.twimg.com/amplify_video/1/vid/hi.mp4"],
+    "media_extended": [
+        {"type": "video", "url": "https://video.twimg.com/amplify_video/1/vid/hi.mp4"}
+    ],
+}
+
+
+class NormalizeTweetTests(unittest.TestCase):
+    def test_normalize_fx_extracts_author_text_links_media(self):
+        tweet = bu.normalize_fx(FX_PAYLOAD, "Alissonerdx", "2136696213718090081")
+        self.assertEqual(tweet["source"], "fxtwitter")
+        self.assertEqual(tweet["author"]["name"], "NRDX")
+        self.assertEqual(tweet["author"]["handle"], "Alissonerdx")
+        self.assertIn("Motion Transfer", tweet["text"])
+        self.assertEqual(
+            tweet["vxtwitter_url"],
+            "https://vxtwitter.com/Alissonerdx/status/2136696213718090081",
+        )
+        self.assertIn("https://huggingface.co/Alissonerdx/Minimax-H3", tweet["links"])
+        self.assertIn("https://buymeacoffee.com/nrdx", tweet["links"])
+
+    def test_normalize_fx_selects_highest_bitrate_mp4(self):
+        tweet = bu.normalize_fx(FX_PAYLOAD, "Alissonerdx", "2136696213718090081")
+        self.assertEqual(len(tweet["media"]), 1)
+        video = tweet["media"][0]
+        self.assertEqual(video["kind"], "video")
+        self.assertIn("1920x1080", video["url"])
+        self.assertNotIn("480x270", video["url"])
+
+    def test_best_video_url_prefers_bitrate_then_falls_back(self):
+        item = {
+            "url": "https://video.twimg.com/default.mp4",
+            "variants": [
+                {"url": "https://video.twimg.com/a.mp4", "bitrate": 100},
+                {"url": "https://video.twimg.com/b.mp4", "bitrate": 900},
+            ],
+        }
+        self.assertEqual(bu.best_video_url(item), "https://video.twimg.com/b.mp4")
+        self.assertEqual(bu.best_video_url({"url": "https://x/y.mp4"}), "https://x/y.mp4")
+
+    def test_normalize_vx_fallback(self):
+        tweet = bu.normalize_vx(VX_PAYLOAD, "Alissonerdx", "2136696213718090081")
+        self.assertEqual(tweet["source"], "vxtwitter")
+        self.assertEqual(tweet["author"]["name"], "NRDX")
+        self.assertEqual(tweet["media"][0]["kind"], "video")
+        self.assertEqual(
+            tweet["vxtwitter_url"],
+            "https://vxtwitter.com/Alissonerdx/status/2136696213718090081",
+        )
+
+    def test_normalizers_reject_garbage(self):
+        self.assertIsNone(bu.normalize_fx({}, "h", "1"))
+        self.assertIsNone(bu.normalize_fx("nope", "h", "1"))
+        self.assertIsNone(bu.normalize_vx("nope", "h", "1"))
+        self.assertIsNone(bu.normalize_vx({}, "h", "1"))
+
+    def test_media_filename_derives_extension(self):
+        self.assertEqual(
+            bu.media_filename("123", 1, "https://video.twimg.com/a/b/clip.mp4?tag=29", "video"),
+            "123_1.mp4",
+        )
+        self.assertEqual(
+            bu.media_filename("123", 2, "https://pbs.twimg.com/media/abc", "image"),
+            "123_2.jpg",
+        )
+
+
+# --------------------------------------------------------------------------- #
+# creator-posts
+# --------------------------------------------------------------------------- #
+
+CREATOR_ROW = {
+    "message_id": 222,
+    "channel_id": 111,
+    "author_id": 42,
+    "content": (
+        "look at this https://youtu.be/abc and "
+        "https://cdn.discordapp.com/attachments/1/2/shot.png?ex=6b267b11"
+    ),
+    "created_at": "2026-12-20T10:00:00+00:00",
+    "reaction_count": 7,
+    "attachments": [{"url": "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11"}],
+    "is_deleted": False,
+    "message_type": 0,
+}
+
+
+class CreatorPostsTests(unittest.TestCase):
+    def test_shape_extracts_media_and_permalink(self):
+        post = bu.shape_creator_post(CREATOR_ROW, "top_gens")
+        self.assertEqual(post["channel_name"], "top_gens")
+        self.assertEqual(post["reaction_count"], 7)
+        self.assertEqual(
+            post["permalink"], f"https://discord.com/channels/{bu.GUILD_ID}/111/222"
+        )
+        kinds = {m["kind"] for m in post["media"]}
+        self.assertEqual(kinds, {"link", "image", "video"})
+        urls = {m["url"] for m in post["media"]}
+        self.assertIn("https://youtu.be/abc", urls)
+        self.assertIn("https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11", urls)
+
+    def test_shape_falls_back_to_channel_id(self):
+        post = bu.shape_creator_post(CREATOR_ROW, None)
+        self.assertEqual(post["channel_name"], "111")
+
+    def test_media_only_filter(self):
+        with_media = bu.shape_creator_post(CREATOR_ROW, "c")
+        without = bu.shape_creator_post(
+            {**CREATOR_ROW, "message_id": 333, "content": "just words", "attachments": []},
+            "c",
+        )
+        self.assertEqual(len(bu.filter_creator_posts([with_media, without])), 2)
+        kept = bu.filter_creator_posts([with_media, without], media_only=True)
+        self.assertEqual([p["message_id"] for p in kept], [222])
+
+    def test_params_filter_by_author_and_window(self):
+        params = bu.creator_posts_params("42", "2026-12-01T00:00:00+00:00", 25)
+        self.assertEqual(params["author_id"], "eq.42")
+        self.assertEqual(params["created_at"], "gte.2026-12-01T00:00:00+00:00")
+        self.assertEqual(params["order"], "created_at.desc")
+        self.assertEqual(params["limit"], 25)
+        self.assertEqual(params["is_deleted"], "is.false")
+
+    def test_since_uses_days_window(self):
+        now = bu.parse_iso("2026-12-27T00:00:00Z")
+        self.assertEqual(bu.creator_posts_since(14, now=now), "2026-12-13T00:00:00+00:00")
+        self.assertEqual(bu.creator_posts_since(0, now=now), "2026-12-27T00:00:00+00:00")
 
 
 if __name__ == "__main__":

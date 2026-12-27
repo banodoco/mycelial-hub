@@ -19,8 +19,9 @@ The workspace is a two-primitive Otto spine plus the material a run needs:
   paths and the drafting core.
 - [`voice/`](voice/pom-voice.md) — Peter's actual voice, plus verbatim [exemplars](voice/exemplars) of real
   posted chains to calibrate against.
-- `scripts/` — the `bndc_update.py` toolkit (`collect`, `check-members`, `diff-last`, `stage`, `refresh`,
-  `render`, `validate`) and its tests. Every run writes only to `.local/<YYYY-MM-DD>/`, which is gitignored.
+- `scripts/` — the `bndc_update.py` toolkit (`collect`, `check-members`, `diff-last`, `fetch-x`,
+  `creator-posts`, `stage`, `refresh`, `render`, `validate`) and its tests. Every run writes only to
+  `.local/<YYYY-MM-DD>/`, which is gitignored.
 
 ## Quickstart
 
@@ -49,6 +50,13 @@ python3 scripts/bndc_update.py check-members <id-or-name> --json
 
 # Calibrate against last week's real posts vs last week's draft.
 python3 scripts/bndc_update.py diff-last --limit 15
+
+# Fetch an X/Twitter post's metadata + media (downloads into .local/<today>/media).
+python3 scripts/bndc_update.py fetch-x https://x.com/<handle>/status/<id> --json
+python3 scripts/bndc_update.py fetch-x https://x.com/<handle>/status/<id> --stage   # -> CDN url
+
+# Find that one great post by a creator across the whole Discord, fast.
+python3 scripts/bndc_update.py creator-posts "<id-or-name>" --days 14 --media-only
 
 # Render the self-contained review page (Draft Message Cards + shortlist).
 python3 scripts/review.py .local/<YYYY-MM-DD>
