@@ -84,6 +84,8 @@ CREATOR_MAX_ROWS = 500
 
 CHAIN_GAP = timedelta(hours=2)
 PLACEHOLDERS = ("[PICK", "[UPLOAD", "[MEDIA", "<!--")
+LOW_RES_SHORT_SIDE = 720  # px: shorter side below this is a low-res source
+LOW_BITRATE_BPS = 1_500_000  # bps: video bitrate below this is a low-bitrate source
 BAD_MENTION_RE = re.compile(r"<@(?![!&]?\d)")
 STATUS_RE = re.compile(r"\*\*Status:\*\*\s*(\S+)", re.IGNORECASE)
 DATE_RE = re.compile(r"\*\*Date:\*\*\s*(\d{4}-\d{2}-\d{2})")
@@ -1261,12 +1263,19 @@ def cmd_stage(args) -> int:
     staged = stage_file(target, args.channel_id, args.caption, token=token)
     if staged is None:
         return 1
+    probe = probe_video_quality(target)
+    staged["quality"] = probe
+    staged["quality_warnings"] = quality_warnings(probe)
     if args.json:
         print(json.dumps(staged, indent=2, ensure_ascii=False))
         return 0
     print(f"\nuploaded: {staged['filename']} ({staged['bytes'] / 1048576:.1f} MB)")
     print(f"CDN url: {staged['url']}")
     print(f"message: {staged['permalink']}")
+    if probe:
+        print(f"quality: {quality_summary(probe)}")
+    for warning in staged["quality_warnings"]:
+        print(f"WARN: {warning}")
     return 0
 
 
@@ -1599,6 +1608,104 @@ def ffprobe_duration(path: Path) -> float | None:
         return None
 
 
+def _as_int(value) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def probe_video_quality(path: Path) -> dict | None:
+    """``{width, height, video_bitrate_bps, duration, bytes}`` for a video, else ``None``.
+
+    Returns ``None`` when ``ffprobe`` is absent, the probe fails, or the file
+    carries no readable video stream — so callers can treat "unknown" as "do not
+    warn" rather than "assume HD".
+    """
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height,bit_rate:format=duration,size,bit_rate",
+                "-of", "json", str(path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except (TypeError, ValueError):
+        return None
+    streams = payload.get("streams") or []
+    if not streams:
+        return None
+    stream = streams[0] or {}
+    fmt = payload.get("format") or {}
+    width = _as_int(stream.get("width"))
+    height = _as_int(stream.get("height"))
+    if not width or not height:
+        return None
+    return {
+        "width": width,
+        "height": height,
+        "video_bitrate_bps": _as_int(stream.get("bit_rate")) or _as_int(fmt.get("bit_rate")),
+        "duration": _as_float(fmt.get("duration")),
+        "bytes": _as_int(fmt.get("size")),
+    }
+
+
+def quality_summary(probe: dict | None) -> str:
+    """One-line ``WxH · X.XX Mbps · Y.Y MiB`` summary of a probe."""
+    probe = probe or {}
+    mbps = (probe.get("video_bitrate_bps") or 0) / 1_000_000
+    mib = (probe.get("bytes") or 0) / 1048576
+    return (
+        f"{probe.get('width') or '?'}x{probe.get('height') or '?'} · "
+        f"{mbps:.2f} Mbps · {mib:.1f} MiB"
+    )
+
+
+def quality_warnings(probe: dict | None) -> list[str]:
+    """Non-blocking warnings when a probed source is below the HD floor.
+
+    Flags a sub-720px short side (:data:`LOW_RES_SHORT_SIDE`) and a sub-1.5 Mbps
+    video bitrate (:data:`LOW_BITRATE_BPS`); an absent/empty probe is silent.
+    """
+    if not probe:
+        return []
+    warnings: list[str] = []
+    width = _as_int(probe.get("width"))
+    height = _as_int(probe.get("height"))
+    short_side = min(width, height) if width and height else 0
+    if short_side and short_side < LOW_RES_SHORT_SIDE:
+        warnings.append(
+            f"low-res source {width}x{height} (short side {short_side}px < "
+            f"{LOW_RES_SHORT_SIDE}px) — check the creator's newer posts/replies or "
+            "Discord shares for an HD/upscaled version"
+        )
+    bitrate = _as_int(probe.get("video_bitrate_bps"))
+    if bitrate and bitrate < LOW_BITRATE_BPS:
+        warnings.append(
+            f"low-bitrate source {bitrate / 1_000_000:.2f} Mbps < "
+            f"{LOW_BITRATE_BPS / 1_000_000:.1f} Mbps — check the creator's newer "
+            "posts/replies or Discord shares for an HD/upscaled version"
+        )
+    return warnings
+
+
 def transcode_to_fit(path: Path, max_mb: float, warnings: list) -> Path:
     """Transcode ``path`` under ``max_mb`` with ffmpeg; return the fitting file.
 
@@ -1742,6 +1849,10 @@ def render_tweet(tweet: dict) -> str:
         out += [f"    - [{m['kind']}] {m['url']}" for m in tweet["media"]]
     for entry in tweet.get("files") or []:
         out.append(f"  file: {entry['path']} ({entry['bytes'] / 1048576:.1f} MB)")
+    if tweet.get("quality"):
+        out.append(f"  quality: {quality_summary(tweet['quality'])}")
+    for warning in tweet.get("quality_warnings") or []:
+        out.append(f"  WARN: {warning}")
     staged = tweet.get("staged") or {}
     if staged.get("permalink") or staged.get("url"):
         out.append(f"  staged: {staged.get('permalink') or staged['url']}")
@@ -1778,6 +1889,14 @@ def cmd_fetch_x(args) -> int:
         tweet = fetch_tweet(handle, tweet_id)
         if args.download or args.stage:
             tweet["files"] = download_tweet_media(tweet, out_dir, args.max_mb, warnings)
+            primary = next(
+                (f for f in tweet["files"] if f.get("kind") == "video"),
+                tweet["files"][0] if tweet["files"] else None,
+            )
+            if primary:
+                probe = probe_video_quality(Path(primary.get("download") or primary["path"]))
+                tweet["quality"] = probe
+                tweet["quality_warnings"] = quality_warnings(probe)
         if args.stage:
             tweet["staged"] = stage_tweet_media(
                 tweet, args.channel_id, args.caption, warnings, token=token
@@ -2047,6 +2166,12 @@ def validate_draft(messages: list[str], nitro: bool = False) -> dict:
             errors.append(
                 f"message {index}: malformed mention {snippet!r} — "
                 "Discord mentions must be <@digits>"
+            )
+        if "_fit." in message:
+            warnings.append(
+                f"message {index}: `_fit.` media is a transcoded fallback — confirm the "
+                "untouched HD original does not fit Discord's cap before accepting the "
+                "downscaled copy"
             )
 
     pings: dict[str, list[int]] = {}

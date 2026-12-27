@@ -48,6 +48,18 @@ Everything else in this public repository leans the other way:
 - A message posted with Nitro is at most **4,000 characters**.
 - `validate <run_dir> --nitro` checks the 4,000 limit; the default check is 2,000.
 
+## Media quality rule
+
+Highest-quality original by default, transcoding only as a last resort:
+
+- Upload the **untouched original first**; let the automatic HTTP 413 step-down re-encode only when Discord
+  actually refuses it.
+- When a clip lives on X, take the **highest-bitrate variant** (`fetch-x` picks the best MP4 automatically).
+- If a source is **below 720px on its short side or under 1.5 Mbps**, check the creator's newer posts/replies
+  or Discord shares for an HD/upscaled version before using it.
+- When the creator posted the same clip **both raw on Discord and re-encoded on X**, prefer the **raw Discord
+  original** over the X re-encode.
+
 ## Sequence convention
 
 - Open with `Hi @everyone,` or `Hey @everyone, welcome to this week's update!` and then go straight in.

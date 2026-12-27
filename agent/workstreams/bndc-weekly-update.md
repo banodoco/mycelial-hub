@@ -86,6 +86,8 @@ default when he has already decided what the post is about.
    missing). For media that lives on X, pull the metadata and media in one step — `fetch-x <status-url>`
    prints the `vxtwitter_url` and media URLs, and `fetch-x <status-url> --stage` downloads the best MP4
    (transcoding under `--max-mb` when needed) and uploads it, returning the fresh Discord CDN URL.
+   Upload the untouched original first and prefer the highest-quality source — see the
+   [Media quality rule](../../channels/bndc-updates.md#media-quality-rule) before accepting any downscaled copy.
 5. `refresh` the staged message IDs and validate the draft, then hand Peter the rendered cards to
    **Copy 1…N** and post himself:
 

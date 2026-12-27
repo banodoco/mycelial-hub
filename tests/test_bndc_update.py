@@ -1978,6 +1978,90 @@ class FetchXStageTests(unittest.TestCase):
         # Still inside the boosted-server ceiling: no needless crush of a 56 MB clip.
         self.assertLess(args.max_mb, 100.0)
 
+    def test_json_output_includes_quality_probe(self):
+        probe = {"width": 1024, "height": 1408, "video_bitrate_bps": 10_400_000,
+                 "duration": 12.5, "bytes": 17_000_000}
+        with mock.patch.dict(os.environ, {bu.BOT_TOKEN_ENV: "tok"}, clear=True):
+            with mock.patch.object(bu, "fetch_tweet", return_value=dict(self.TWEET)):
+                with mock.patch.object(bu, "download_tweet_media",
+                                       return_value=[{"url": "u", "kind": "video",
+                                                      "path": "/tmp/x.mp4", "download": "/tmp/x.mp4",
+                                                      "bytes": 10}]):
+                    with mock.patch.object(bu, "upload_to_stage", return_value=self.STAGED):
+                        with mock.patch.object(bu, "probe_video_quality", return_value=probe):
+                            code, out, err = run_cli(["fetch-x", self.URL, "--stage", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["quality"]["width"], 1024)
+        self.assertEqual(payload["quality_warnings"], [])
+
+
+class VideoQualityTests(unittest.TestCase):
+    def probe(self, payload, returncode=0, which="/usr/bin/ffprobe"):
+        completed = subprocess.CompletedProcess([], returncode, json.dumps(payload), "")
+        with mock.patch.object(bu.shutil, "which", return_value=which):
+            with mock.patch.object(bu.subprocess, "run", return_value=completed):
+                return bu.probe_video_quality(Path("/tmp/clip.mp4"))
+
+    def test_probe_reads_dimensions_bitrate_and_size(self):
+        probe = self.probe({
+            "streams": [{"width": 1024, "height": 1408, "bit_rate": "10400000"}],
+            "format": {"duration": "12.5", "size": "17000000", "bit_rate": "10880000"},
+        })
+        self.assertEqual((probe["width"], probe["height"]), (1024, 1408))
+        self.assertEqual(probe["video_bitrate_bps"], 10_400_000)
+        self.assertAlmostEqual(probe["duration"], 12.5)
+        self.assertEqual(probe["bytes"], 17_000_000)
+
+    def test_probe_falls_back_to_format_bitrate(self):
+        probe = self.probe({
+            "streams": [{"width": 640, "height": 480}],
+            "format": {"duration": "5", "size": "1000", "bit_rate": "900000"},
+        })
+        self.assertEqual(probe["video_bitrate_bps"], 900_000)
+
+    def test_probe_returns_none_without_ffprobe(self):
+        self.assertIsNone(self.probe({"streams": [{"width": 1, "height": 1}]}, which=None))
+
+    def test_probe_returns_none_for_non_video_and_bad_output(self):
+        self.assertIsNone(self.probe({"streams": [], "format": {}}))
+        self.assertIsNone(self.probe({}, returncode=1))
+
+    def test_quality_warnings_flag_low_res_and_low_bitrate(self):
+        low = bu.quality_warnings({"width": 480, "height": 864, "video_bitrate_bps": 900_000})
+        self.assertEqual(len(low), 2)
+        self.assertTrue(all("HD/upscaled version" in warning for warning in low))
+
+    def test_quality_warnings_clean_for_hd_source(self):
+        self.assertEqual(
+            bu.quality_warnings({"width": 1024, "height": 1408, "video_bitrate_bps": 10_000_000}),
+            [],
+        )
+
+    def test_quality_warnings_are_silent_without_a_probe(self):
+        self.assertEqual(bu.quality_warnings(None), [])
+
+    def test_quality_summary_formats_megabits_and_mebibytes(self):
+        summary = bu.quality_summary(
+            {"width": 1024, "height": 1408, "video_bitrate_bps": 10_400_000, "bytes": 17_000_000}
+        )
+        self.assertEqual(summary, "1024x1408 · 10.40 Mbps · 16.2 MiB")
+
+
+class FitMediaWarningTests(unittest.TestCase):
+    def test_validate_warns_on_transcoded_fit_media(self):
+        report = bu.validate_draft(
+            ["Look at this https://cdn.discordapp.com/attachments/1/2/clip_fit.mp4"]
+        )
+        self.assertTrue(report["ok"])
+        self.assertTrue(any("_fit." in warning for warning in report["warnings"]))
+
+    def test_validate_is_quiet_without_fit_media(self):
+        report = bu.validate_draft(
+            ["Look at this https://cdn.discordapp.com/attachments/1/2/clip.mp4"]
+        )
+        self.assertFalse(any("_fit." in warning for warning in report["warnings"]))
+
 
 class RefreshTests(unittest.TestCase):
     def test_discord_route_used_with_channel_and_token(self):
