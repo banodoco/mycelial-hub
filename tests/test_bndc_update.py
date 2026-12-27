@@ -18,10 +18,13 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from html import unescape as html_unescape
 from pathlib import Path
 from unittest import mock
 
@@ -715,6 +718,15 @@ def sample_items() -> dict:
     )
 
 
+def review_markup(page: str) -> str:
+    """The review page without its inline ``<script>``.
+
+    Card markup is what the render tests assert on: the script block is code, and
+    its JS mirror of the renderer legitimately mentions the same tag names.
+    """
+    return re.sub(r"<script>.*?</script>", "", page, flags=re.S)
+
+
 class ReviewRenderTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -766,7 +778,7 @@ class ReviewRenderTests(unittest.TestCase):
         self.assertIn("Message 1 of 2", html)
         self.assertIn("Message 2 of 2", html)
         self.assertIn("Copy message 1", html)
-        self.assertIn("Copy all", html)
+        self.assertIn("Copy edited messages", html)
         self.assertIn("<video controls", html)
         self.assertEqual(html.count('class="btn copy"'), 2)
         self.assertIn('data-pick="900000000000000001"', html)
@@ -776,8 +788,14 @@ class ReviewRenderTests(unittest.TestCase):
     def test_mentions_resolve_to_short_names(self):
         draft = "thanks <@900000000000000100> for the guide\n"
         html = self.html_for(draft=draft, items=sample_items())
-        self.assertIn(">@WAS</span>", html)
-        self.assertNotIn("&lt;@900000000000000100&gt;", html)
+        prose = re.search(r'<div class="prose" id="prose-1">(.*?)</div>', html, re.S).group(1)
+        self.assertIn(">@WAS</span>", prose)
+        self.assertNotIn("&lt;@900000000000000100&gt;", prose)
+        # The raw token survives verbatim in the editor, ready to re-post.
+        editor = re.search(r'<textarea class="msg-editor"[^>]*>(.*?)</textarea>', html, re.S)
+        self.assertEqual(
+            html_unescape(editor.group(1)), "thanks <@900000000000000100> for the guide"
+        )
 
     def test_unknown_mention_falls_back_to_raw_id(self):
         html = self.html_for(draft="thanks <@424242> for the guide\n")
@@ -862,7 +880,7 @@ class ReviewRenderTests(unittest.TestCase):
 
     def test_media_rendered_once_per_message(self):
         draft = "hello\nhttps://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=1&hm=a\n"
-        html = self.html_for(draft=draft)
+        html = review_markup(self.html_for(draft=draft))
         self.assertEqual(html.count("<video controls"), 1)
         self.assertNotIn("&amp;amp;", html)
 
@@ -872,7 +890,7 @@ class ReviewRenderTests(unittest.TestCase):
         items["items"][0]["media"] = [
             {"url": "https://cdn.discordapp.com/attachments/1/2/extra.mp4?ex=6b267b11", "kind": "video"}
         ]
-        html = self.html_for(items=items)
+        html = review_markup(self.html_for(items=items))
         self.assertEqual(html.count("<video controls"), 1)
         self.assertIn("extra.mp4", html)
         self.assertIn('preload="none"', html)
@@ -898,6 +916,106 @@ class ReviewRenderTests(unittest.TestCase):
         html = (self.run_dir / "review.html").read_text(encoding="utf-8")
         self.assertNotIn("Draft message cards", html)
         self.assertNotIn("stale local draft", html)
+
+    # -- inline draft editing ---------------------------------------------- #
+
+    def test_draft_cards_expose_inline_editors(self):
+        draft = (
+            "First message from <@900000000000000100> here.\n\n---\n\n"
+            "Second message\n"
+        )
+        html = self.html_for(draft=draft, items=sample_items())
+        self.assertEqual(html.count('class="msg-editor"'), 2)
+        self.assertIn('data-msg-index="1"', html)
+        self.assertIn('data-msg-index="2"', html)
+        self.assertIn('data-edit="1"', html)
+        self.assertIn(">Edit</button>", html)
+        self.assertIn('data-reset-msg="2"', html)
+        self.assertIn('id="count-1"', html)
+        self.assertIn('id="edited-1"', html)
+        self.assertIn('id="prose-1"', html)
+        self.assertIn("Copy edited messages", html)
+        self.assertIn("Reset edits", html)
+        self.assertIn("Download 2026-12-18.md", html)
+        self.assertIn('data-filename="2026-12-18.md"', html)
+        # The editor carries the mention map, so a live edit keeps resolving ids.
+        self.assertIn('const MENTIONS = {"900000000000000100": "WAS"', html)
+
+    def test_editor_holds_the_exact_raw_message(self):
+        draft = (
+            "thanks <@900000000000000100> for <b>x</b> & \"quotes\"\n\n---\n\nplain tail\n"
+        )
+        html = self.html_for(draft=draft, items=sample_items())
+        bodies = re.findall(
+            r'<textarea class="msg-editor"[^>]*>(.*?)</textarea>', html, re.S
+        )
+        self.assertEqual(
+            [html_unescape(body) for body in bodies],
+            ["thanks <@900000000000000100> for <b>x</b> & \"quotes\"", "plain tail"],
+        )
+        self.assertIn("&lt;@900000000000000100&gt;", html)
+        self.assertNotIn("<b>x</b>", html)
+
+    def test_embedded_json_cannot_close_the_script_block(self):
+        draft = "nasty </script><script>alert(1)</script> message\n"
+        html = self.html_for(draft=draft, items=sample_items())
+        self.assertEqual(html.count("</script>"), 1)
+        self.assertIn("<\\/script>", html)
+        self.assertNotIn("<script>alert(1)</script>", html)
+
+    def test_run_payload_carries_the_record_for_download(self):
+        record = (
+            "# Banodoco Update — 2026-12-18\n\n**Status:** draft\n\n"
+            "<!-- messages:start -->\nhello <@900000000000000100>\n\n---\n\nbye\n"
+            "<!-- messages:end -->\n\n## Sources\n\n| Msg |\n"
+        )
+        html = self.html_for(draft=record, items=sample_items())
+        payload = json.loads(
+            re.search(r"const RUN = (\{.*\});", html).group(1).replace("<\\/", "</")
+        )
+        self.assertEqual(payload["draft"]["filename"], "2026-12-18.md")
+        self.assertEqual(payload["draft"]["messages"], ["hello <@900000000000000100>", "bye"])
+        self.assertTrue(payload["draft"]["prefix"].endswith(review.MESSAGES_START))
+        self.assertTrue(payload["draft"]["suffix"].startswith(review.MESSAGES_END))
+        self.assertIn("## Sources", payload["draft"]["suffix"])
+        self.assertEqual(payload["mentions"]["900000000000000100"], "WAS")
+        self.assertFalse(payload["nitro"])
+        # Download rebuilds the record byte for byte when nothing was edited.
+        rebuilt = (
+            payload["draft"]["prefix"]
+            + "\n"
+            + "\n\n---\n\n".join(payload["draft"]["messages"])
+            + "\n"
+            + payload["draft"]["suffix"]
+        )
+        self.assertEqual(rebuilt, record)
+
+    def test_record_wrappers_are_empty_without_markers(self):
+        self.assertEqual(review.record_wrappers("just a plain draft\n"), ("", ""))
+        self.assertEqual(review.record_wrappers(review.MESSAGES_END + review.MESSAGES_START), ("", ""))
+
+    def test_char_badge_warn_band_near_the_limit(self):
+        self.assertEqual(review.char_badge(1800), ("ok", "1800 / 2000"))
+        self.assertEqual(review.char_badge(1900), ("warn", "1900 / 2000"))
+        self.assertEqual(review.char_badge(2001), ("nitro", "2001 / 4000"))
+        self.assertEqual(review.char_badge(1900, nitro=True), ("ok", "1900 / 2000"))
+        self.assertEqual(review.char_badge(4001), ("over", "4001 / 4000+"))
+
+    def test_inline_script_passes_node_check(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        html = self.html_for(
+            draft="hello <@900000000000000100> https://example.com/a)\n", items=sample_items()
+        )
+        script = re.search(r"<script>\n(.*?)\n</script>", html, re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            script_file = Path(tmp) / "review.js"
+            script_file.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [node, "--check", str(script_file)], capture_output=True, text=True, check=False
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 # --------------------------------------------------------------------------- #
