@@ -9,12 +9,11 @@ tag = "v0.6.0"
 name = "mycelial-hub"
 skill_namespace = "mycelial-hub-"
 
-# Two primitives only.
+# Three record kinds: `channel`, `format`, and `update`.
 #
-# A `channel` is *where* a post goes: one Discord destination with its audience,
-# limits and privacy rules. A `format` is *how* it reads: one reusable shape of
-# update that points at the channels it is written for. Nothing else is a record
-# here — workstreams live in prose under agent/, and voice lives under voice/.
+# A `channel` is *where* a post goes, a `format` is *how* it reads, and an
+# `update` is a single chronological draft or posted archive under updates/.
+# Workstreams live in prose under agent/, and voice lives under voice/.
 
 [kinds.channel]
 name = "channels"

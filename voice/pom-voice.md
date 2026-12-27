@@ -51,12 +51,14 @@ The tone is talking-to-friends, not announcing-to-an-audience.
 
 - Credit a creator by tagging them at **first mention** as a mention, then by their **natural short name** on
   repeats: tag once, then "And another one from VK" — never the full display name, never "VK (5080 128gb)".
-- In this public repository, drafts and exemplars replace the raw mention with a role placeholder like
-  `<@CREATOR_A>`; when the post itself goes out, the placeholder becomes the real mention.
+- The paste-ready draft in `updates/<YYYY-MM-DD>.md` keeps the real mention; only the committed exemplars rub
+  it down to a role placeholder like `<@CREATOR_A>` (see the
+  [paste-ready rule](../channels/bndc-updates.md#public-git-and-paste-ready-rule)).
 - Attributions are chatty and name the source medium: "by Mankyu on X", "this from his X is just glorious",
   "check out this sequence by Ingi".
-- Media sits on its own line as a bare URL (Discord, X via `vxtwitter`, Hugging Face). In this repository a
-  raw CDN link is replaced by the durable message permalink plus `[media: <filename>]`.
+- Media sits on its own line as a bare URL (Discord, X via `vxtwitter`, Hugging Face): the paste-ready draft
+  keeps the live URL, and the committed exemplars replace it with the durable message permalink plus
+  `[media: <filename>]`.
 - When he praises a tool, he says what it lets you do and what he would do with it: "if there's something
   you'd like to exist, you can almost certainly do it w/ time and effort".
 

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Focused tests for scripts/bndc_update.py and scripts/review.py.
 
-No live network: every Hivemind-shaped input is a literal fixture and the
-privacy/length/expiry logic is exercised through pure functions.
+No live network: every Hivemind-shaped input is a literal fixture, every HTTP
+probe is monkey-patched, and the privacy/length/expiry logic is exercised through
+pure functions.
 
 Run with::
 
-    python3 -m unittest tests/test_bndc_update.py
+    python3 -m unittest discover -s tests -v
 """
 
 from __future__ import annotations
@@ -16,9 +17,11 @@ import copy
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -28,6 +31,95 @@ if str(SCRIPTS) not in sys.path:
 
 import bndc_update as bu  # noqa: E402
 import review  # noqa: E402
+
+
+def run_cli(argv: list[str]) -> tuple[int, str, str]:
+    """Run ``bndc_update.main`` and capture ``(code, stdout, stderr)``."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = bu.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class FakeHive:
+    """Stand-in for :class:`bu.Hive` with canned rows, filtered PostgREST-style."""
+
+    def __init__(self, messages=None, reaction_log=None, reactions=None, channels=None, members=None):
+        self.messages = list(messages or [])
+        self.reaction_log = list(reaction_log or [])
+        self.reactions = list(reactions or [])
+        self.channels = dict(channels or {})
+        self.members = list(members or [])
+        self.calls: list[tuple[str, dict]] = []
+
+    def try_get(self, resource, params=None, warnings=None, label=""):
+        params = params or {}
+        self.calls.append((resource, params))
+        if resource == "discord_reaction_log":
+            return list(self.reaction_log)
+        if resource == "discord_reactions":
+            return list(self.reactions)
+        if resource == "discord_channels":
+            return [
+                {"channel_id": int(cid), "channel_name": name}
+                for cid, name in self.channels.items()
+            ]
+        if resource == "members":
+            wanted = str(params.get("member_id") or "")
+            rows = list(self.members)
+            if wanted.startswith("eq."):
+                rows = [row for row in rows if str(row.get("member_id")) == wanted[3:]]
+            return rows
+        if resource == "discord_messages":
+            return self._messages(params)
+        return []
+
+    def _messages(self, params: dict) -> list[dict]:
+        rows = list(self.messages)
+        for key, value in params.items():
+            text = str(value)
+            if key == "message_id" and text.startswith("in.("):
+                wanted = {part.strip() for part in text[4:-1].split(",") if part.strip()}
+                rows = [row for row in rows if str(row.get("message_id")) in wanted]
+            elif key == "channel_id" and text.startswith("eq."):
+                rows = [row for row in rows if str(row.get("channel_id")) == text[3:]]
+            elif key == "author_id" and text.startswith("eq."):
+                rows = [row for row in rows if str(row.get("author_id")) == text[3:]]
+        if "desc" in str(params.get("order") or ""):
+            rows.sort(key=lambda row: (str(row.get("created_at")), row.get("message_id")), reverse=True)
+        cursor = re.search(
+            r"created_at\.lt\.(\S+?),and\(created_at\.eq\.[^,]+,message_id\.lt\.(\d+)\)",
+            str(params.get("or") or ""),
+        )
+        if cursor:
+            cutoff, mid = cursor.group(1), int(cursor.group(2))
+            rows = [
+                row for row in rows
+                if (str(row.get("created_at")), -int(row.get("message_id"))) < (cutoff, -mid)
+            ]
+        limit = params.get("limit")
+        if isinstance(limit, int) and limit >= 0:
+            rows = rows[:limit]
+        return rows
+
+    def calls_for(self, resource: str) -> list[dict]:
+        return [params for name, params in self.calls if name == resource]
+
+
+def message(message_id, channel_id=900, author_id=901, content="hello", created_at=None,
+            reactions=5, attachments=None):
+    """A ``discord_messages`` row with the columns the toolkit selects."""
+    return {
+        "message_id": message_id,
+        "channel_id": channel_id,
+        "author_id": author_id,
+        "content": content,
+        "created_at": created_at or "2026-12-18T12:00:00+00:00",
+        "reaction_count": reactions,
+        "attachments": attachments or [],
+        "is_deleted": False,
+        "message_type": 0,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -58,9 +150,6 @@ class ShortNameTests(unittest.TestCase):
     def test_empty_and_none(self):
         self.assertIsNone(bu.short_name(None))
         self.assertEqual(bu.short_name(""), "")
-
-    def test_review_alias_matches(self):
-        self.assertEqual(review.__name__, "review")
 
 
 # --------------------------------------------------------------------------- #
@@ -103,43 +192,86 @@ class PrivacyTests(unittest.TestCase):
         allowed = bu.member_result(
             "900000000000000100",
             {
-                "member_id": 900000000000000100,
-                "username": "vkamv",
-                "global_name": "VK (5080 128gb)",
-                "server_nick": "VK (5080 128gb)",
-                "include_in_updates": True,
-                "allow_content_sharing": True,
+                "match_type": "exact",
+                "row": {
+                    "member_id": 900000000000000100,
+                    "username": "vkamv",
+                    "global_name": "VK (5080 128gb)",
+                    "server_nick": "VK (5080 128gb)",
+                    "include_in_updates": True,
+                    "allow_content_sharing": True,
+                },
+                "candidates": [],
             },
         )
         self.assertEqual(allowed["status"], "allowed")
+        self.assertEqual(allowed["match_type"], "exact")
         self.assertEqual(allowed["short_name"], "VK")
         self.assertEqual(allowed["display_name"], "VK (5080 128gb)")
         self.assertEqual(allowed["mention"], "<@900000000000000100>")
 
-        missing = bu.member_result("nobody", None)
+        missing = bu.member_result("nobody", {"match_type": "none", "row": None, "candidates": []})
         self.assertEqual(missing["status"], "unverified")
         self.assertIsNone(missing["mention"])
         self.assertIsNone(missing["member_id"])
 
         no_mention = bu.member_result(
-            "x", {"member_id": 7, "username": "quiet", "include_in_updates": False,
-                  "allow_content_sharing": True},
+            "x",
+            {
+                "match_type": "exact",
+                "row": {"member_id": 7, "username": "quiet", "include_in_updates": False,
+                        "allow_content_sharing": True},
+                "candidates": [],
+            },
         )
         self.assertEqual(no_mention["status"], "no_mention")
         self.assertEqual(no_mention["mention"], "A community member")
 
-    def test_find_member_numeric_then_text(self):
-        rows = [
-            {"member_id": 111, "username": "alpha", "global_name": "Alpha One", "server_nick": None},
-            {"member_id": 222, "username": "beta", "global_name": "Beta (5090)", "server_nick": "Beta (5090)"},
-        ]
-        self.assertEqual(bu.find_member("222", rows)["username"], "beta")
-        self.assertEqual(bu.find_member("Alpha One", rows)["member_id"], 111)
-        self.assertEqual(bu.find_member("beta", rows)["member_id"], 222)
-        self.assertEqual(bu.find_member("BETA", rows)["member_id"], 222)
-        self.assertEqual(bu.find_member("5090", rows)["member_id"], 222)
-        self.assertIsNone(bu.find_member("999", rows))
-        self.assertIsNone(bu.find_member("", rows))
+    def test_ambiguous_result_never_looks_allowed(self):
+        resolution = bu.match_members(
+            "kent", [{"member_id": 5, "username": "kenta_777", "include_in_updates": True,
+                      "allow_content_sharing": True}]
+        )
+        result = bu.member_result("kent", resolution)
+        self.assertEqual(resolution["match_type"], "partial")
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertIsNone(result["mention"])
+        self.assertIsNone(result["member_id"])
+        self.assertEqual([c["username"] for c in result["candidates"]], ["kenta_777"])
+
+
+class MatchMemberTests(unittest.TestCase):
+    ROWS = [
+        {"member_id": 111, "username": "alpha", "global_name": "Alpha One", "server_nick": None},
+        {"member_id": 222, "username": "beta", "global_name": "Beta (5090)", "server_nick": "Beta (5090)"},
+        {"member_id": 333, "username": "kenta_777", "global_name": "Kenta", "server_nick": "kent"},
+    ]
+
+    def test_exact_matches_resolve_directly(self):
+        self.assertEqual(bu.match_members("222", self.ROWS)["row"]["username"], "beta")
+        self.assertEqual(bu.match_members("Alpha One", self.ROWS)["row"]["member_id"], 111)
+        self.assertEqual(bu.match_members("beta", self.ROWS)["row"]["member_id"], 222)
+        self.assertEqual(bu.match_members("BETA", self.ROWS)["row"]["member_id"], 222)
+        # A digits-only query that is not a member id falls through to display names.
+        self.assertEqual(bu.match_members("5090", self.ROWS)["match_type"], "partial")
+        # Short-name equality is exact: "Beta" matches server_nick "Beta (5090)".
+        self.assertEqual(bu.match_members("Beta", self.ROWS)["row"]["member_id"], 222)
+        # ...and a digits-only display name fragment still matches by nickname.
+        self.assertEqual(bu.match_members("Kenta", self.ROWS)["row"]["member_id"], 333)
+
+    def test_partial_matches_are_reported_ambiguous(self):
+        resolution = bu.match_members("alph", self.ROWS)
+        self.assertEqual(resolution["match_type"], "partial")
+        self.assertIsNone(resolution["row"])
+        self.assertEqual([c["member_id"] for c in resolution["candidates"]], [111])
+
+        both = bu.match_members("be", self.ROWS)
+        self.assertEqual(both["match_type"], "partial")
+        self.assertEqual(sorted(c["member_id"] for c in both["candidates"]), [222])
+
+    def test_no_match(self):
+        self.assertEqual(bu.match_members("999", self.ROWS)["match_type"], "none")
+        self.assertEqual(bu.match_members("", self.ROWS)["match_type"], "none")
 
 
 # --------------------------------------------------------------------------- #
@@ -178,9 +310,9 @@ class DraftParsingTests(unittest.TestCase):
         self.assertIn("Message two", parsed["messages"][1])
         self.assertIn("Message three", parsed["messages"][2])
         self.assertFalse(parsed["body"].lstrip().startswith("---"))
-        for message in parsed["messages"]:
-            self.assertNotIn("\n---\n", message)
-            self.assertFalse(message.startswith("---"))
+        for message_text in parsed["messages"]:
+            self.assertNotIn("\n---\n", message_text)
+            self.assertFalse(message_text.startswith("---"))
 
     def test_no_frontmatter_passthrough(self):
         parsed = review.parse_draft("Just one message.\n\nNo frontmatter here.")
@@ -218,11 +350,30 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(report["message_count"], 2)
 
     def test_placeholders_and_html_comments_block(self):
-        for token in ("[PICK: 12]", "[UPLOAD LOCAL VIDEO: /tmp/x.mp4]", "[MEDIA 34]", "<!-- trim me -->"):
+        tokens = (
+            "[PICK: 12]", "[UPLOAD LOCAL VIDEO: /tmp/x.mp4]", "[MEDIA 34]",
+            "[media: 34]", "[Media: clip.mp4]", "<!-- trim me -->",
+        )
+        for token in tokens:
             with self.subTest(token=token):
                 report = bu.validate_draft([f"hello {token} world"])
                 self.assertFalse(report["ok"])
                 self.assertTrue(any("placeholder" in error for error in report["errors"]))
+
+    def test_malformed_mentions_block(self):
+        for token in ("<@CREATOR_A>", "<@WAS>", "<@>", "hi <@_nope"):
+            with self.subTest(token=token):
+                report = bu.validate_draft([f"thanks {token} for this"])
+                self.assertFalse(report["ok"])
+                self.assertTrue(
+                    any("malformed mention" in error for error in report["errors"]),
+                    report["errors"],
+                )
+
+    def test_real_mentions_are_allowed(self):
+        report = bu.validate_draft(["thanks <@123> and <@!456> for this"])
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(sorted(report["pings"]), ["123", "456"])
 
     def test_repeat_mentions_detected_as_warning(self):
         report = bu.validate_draft(["hey <@123> nice work", "again <@123>, and <@456> too"])
@@ -240,8 +391,20 @@ class ValidateTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# expiry decoding
+# expiry decoding, banners and URL probing
 # --------------------------------------------------------------------------- #
+
+
+def ex_for(moment: datetime) -> str:
+    """The Discord ``ex=`` hex stamp for ``moment`` (second precision)."""
+    return format(int(moment.timestamp()), "x")
+
+
+def expiry_stamp(moment: datetime) -> str:
+    """Exactly how ``ex=`` renders back, so assertions are timezone-proof."""
+    return datetime.fromtimestamp(int(moment.timestamp()), tz=timezone.utc).strftime(
+        "%Y-%m-%d %H:%M UTC"
+    )
 
 
 class ExpiryTests(unittest.TestCase):
@@ -269,6 +432,97 @@ class ExpiryTests(unittest.TestCase):
         self.assertEqual(review.media_kind("https://cdn.discordapp.com/a/b.mp4?ex=1"), "video")
         self.assertEqual(review.media_kind("https://media.discordapp.net/a/b.png?ex=1"), "image")
         self.assertEqual(review.media_kind("https://github.com/x/y"), "link")
+
+    def test_direct_media_url_covers_non_media_attachments(self):
+        self.assertTrue(review.is_direct_media_url("https://cdn.discordapp.com/attachments/1/2/pack.zip?ex=1"))
+        self.assertTrue(review.is_direct_media_url("https://cdn.discordapp.com/a/b.mp4"))
+        self.assertFalse(review.is_direct_media_url("https://github.com/x/y"))
+
+    def test_earliest_expiry_and_banner_urgency(self):
+        soon = datetime.now(timezone.utc) + timedelta(hours=1)
+        late = soon + timedelta(days=5)
+        messages = [
+            f"a https://cdn.discordapp.com/a/b.mp4?ex={ex_for(late)}&is=1",
+            f"b https://cdn.discordapp.com/a/c.mp4?ex={ex_for(soon)}&is=1",
+        ]
+        self.assertEqual(
+            review.earliest_media_expiry(messages).strftime("%Y-%m-%d %H:%M UTC"),
+            expiry_stamp(soon),
+        )
+        banner = review.expiry_banner(messages)
+        self.assertIn("Post before " + expiry_stamp(soon), banner)
+        self.assertIn('class="banner warn"', banner)
+        self.assertIn("expires in", banner)
+
+    def test_banner_expired_and_absent(self):
+        past = datetime.now(timezone.utc) - timedelta(minutes=5)
+        expired = review.expiry_banner([f"https://cdn.discordapp.com/a/b.mp4?ex={ex_for(past)}"])
+        self.assertIn('class="banner expired"', expired)
+        self.assertIn("Post before ", expired)
+        self.assertEqual(review.expiry_banner(["no media here"]), "")
+        self.assertIsNone(review.earliest_media_expiry([]))
+
+
+class UrlCheckTests(unittest.TestCase):
+    FUTURE = "https://cdn.discordapp.com/attachments/1/2/x.mp4?ex=ffffffff&is=1&hm=a"
+    LIVE = "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment"
+
+    def test_dead_media_url_blocks_even_with_future_expiry(self):
+        errors, warnings = bu.url_checks([f"clip {self.FUTURE}"], probe=lambda url: "HTTP 404")
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("HTTP 404", errors[0])
+        self.assertIn(self.FUTURE, errors[0])
+
+    def test_network_error_on_media_blocks(self):
+        errors, _ = bu.url_checks([self.FUTURE], probe=lambda url: "error: timed out")
+        self.assertEqual(len(errors), 1)
+
+    def test_expired_expiry_blocks_without_probing(self):
+        def explode(url):  # pragma: no cover - must never run
+            raise AssertionError("expired URLs must not be probed")
+
+        errors, warnings = bu.url_checks(
+            ["https://cdn.discordapp.com/a/b.mp4?ex=00000001"], probe=explode
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("expired", errors[0])
+
+    def test_expiring_soon_is_a_warning(self):
+        soon = datetime.now(timezone.utc) + timedelta(minutes=45)
+        messages = [f"https://cdn.discordapp.com/a/b.mp4?ex={ex_for(soon)}"]
+        errors, warnings = bu.url_checks(messages, probe=lambda url: "206")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("< 2h away", warnings[0])
+
+    def test_external_links_resolve_or_warn(self):
+        errors, warnings = bu.url_checks([self.LIVE], probe=lambda url: "200")
+        self.assertEqual((errors, warnings), ([], []))
+
+        errors, warnings = bu.url_checks([self.LIVE], probe=lambda url: "HTTP 404")
+        self.assertEqual(len(errors), 1)
+
+        errors, warnings = bu.url_checks([self.LIVE], probe=lambda url: "HTTP 403")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+
+    def test_media_without_expiry_warns(self):
+        errors, warnings = bu.url_checks(
+            ["https://cdn.discordapp.com/attachments/1/2/x.png"], probe=lambda url: "200"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("no ex= expiry", warnings[0])
+
+    def test_probe_kind_classification(self):
+        self.assertEqual(bu.probe_kind("200"), "ok")
+        self.assertEqual(bu.probe_kind("206"), "ok")
+        self.assertEqual(bu.probe_kind("HTTP 404"), "dead")
+        self.assertEqual(bu.probe_kind("HTTP 410"), "dead")
+        self.assertEqual(bu.probe_kind("HTTP 500"), "error")
+        self.assertEqual(bu.probe_kind("error: dns"), "error")
 
 
 # --------------------------------------------------------------------------- #
@@ -348,6 +602,48 @@ class MakeItemTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# shortlist + noisy channels
+# --------------------------------------------------------------------------- #
+
+
+class ShortlistTests(unittest.TestCase):
+    def test_noisy_channels_detected(self):
+        for name in ("introductions", "#nsfw", "nsfw-art", "introductions-2"):
+            self.assertTrue(bu.is_noisy_channel(name), name)
+        for name in ("general", "live_updates", "top_gens", None):
+            self.assertFalse(bu.is_noisy_channel(name), name)
+
+    def test_shortlist_ranks_pom_reactions_first(self):
+        items = [
+            {"id": "1", "sources": ["daily_summaries"], "reaction_count": 99,
+             "created_at": "2026-12-18T01:00:00+00:00"},
+            {"id": "2", "sources": ["highlights"], "reaction_count": 40,
+             "created_at": "2026-12-18T02:00:00+00:00"},
+            {"id": "3", "sources": ["pom_reacted"], "reaction_count": 1,
+             "created_at": "2026-12-18T03:00:00+00:00"},
+        ]
+        chosen = bu.build_shortlist(items)
+        self.assertEqual([item["id"] for item in chosen], ["3", "2", "1"])
+        self.assertTrue(all(item["shortlist"] for item in chosen))
+        self.assertEqual(chosen[0]["shortlist_reason"], "Pom reacted")
+        self.assertIn("40 reactions", chosen[1]["shortlist_reason"])
+
+    def test_shortlist_is_capped_and_tags_every_item(self):
+        items = [
+            {"id": str(index), "sources": ["highlights"], "reaction_count": index,
+             "created_at": "2026-12-18T03:00:00+00:00"}
+            for index in range(50)
+        ]
+        chosen = bu.build_shortlist(items)
+        self.assertEqual(len(chosen), bu.SHORTLIST_MAX)
+        self.assertEqual(sum(1 for item in items if item["shortlist"]), bu.SHORTLIST_MAX)
+        self.assertFalse(any("shortlist_reason" in item for item in items if not item["shortlist"]))
+
+    def test_reason_for_plain_activity(self):
+        self.assertIn("reactions", bu.shortlist_reason({"sources": [], "reaction_count": 3}))
+
+
+# --------------------------------------------------------------------------- #
 # review.py rendering
 # --------------------------------------------------------------------------- #
 
@@ -357,12 +653,14 @@ ITEM_A = {
     "channel_id": 900000000000000010,
     "channel_name": "minimax_h3_gens",
     "author_id": 900000000000000100,
-    "author_name": "VK (5080 128gb)",
-    "short_name": "VK",
+    "author_name": "WAS",
+    "short_name": "WAS",
     "created_at": "2026-12-09T23:57:39+00:00",
     "content": "A **great** clip\nhttps://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=6b252991&hm=x",
     "permalink": "https://discord.com/channels/1076117621407223829/900000000000000010/900000000000000001",
     "reaction_count": 13,
+    "shortlist": True,
+    "shortlist_reason": "Pom reacted",
     "media": [
         {
             "url": "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=6b252991&hm=x",
@@ -390,6 +688,7 @@ ITEM_B = {
     "content": "an early sign of epic vibes",
     "permalink": "https://discord.com/channels/1076117621407223829/900000000000000010/900000000000000002",
     "reaction_count": 4,
+    "shortlist": False,
     "media": [],
     "sources": ["daily_summaries"],
     "privacy": {
@@ -408,7 +707,8 @@ def sample_items() -> dict:
             "run_dir": "x",
             "generated_at": "2026-12-27T00:00:00Z",
             "window": {"since": "2026-12-11T00:00:00Z", "until": "2026-12-18T23:59:59Z"},
-            "counts": {"items": 2},
+            "counts": {"items": 2, "shortlist": 1},
+            "mentions": {"900000000000000100": "WAS"},
             "warnings": [],
             "items": [ITEM_A, ITEM_B],
         }
@@ -418,15 +718,20 @@ def sample_items() -> dict:
 class ReviewRenderTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.run_dir = Path(self._tmp.name) / ".local" / "2026-12-18"
+        self.root = Path(self._tmp.name)
+        self.run_dir = self.root / ".local" / "2026-12-18"
         self.run_dir.mkdir(parents=True)
+        self.record = self.root / "updates" / "2026-12-18.md"
 
     def tearDown(self):
         self._tmp.cleanup()
 
-    def html_for(self, draft: str | None = None, items: dict | None = None) -> str:
+    def html_for(self, draft: str | None = None, items: dict | None = None,
+                 draft_name: str | None = None) -> str:
         if draft is not None:
-            (self.run_dir / "draft.md").write_text(draft, encoding="utf-8")
+            record = self.root / "updates" / (draft_name or "2026-12-18.md")
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text(draft, encoding="utf-8")
         if items is not None:
             (self.run_dir / "items.json").write_text(
                 json.dumps(items, indent=2), encoding="utf-8"
@@ -445,33 +750,85 @@ class ReviewRenderTests(unittest.TestCase):
         self.assertIn("Export picks", html)
         self.assertIn("badge allowed", html)
         self.assertIn("badge no_mention", html)
-        self.assertIn("VK", html)
+        self.assertIn("WAS", html)
         self.assertIn("<video controls", html)
         self.assertIn('id="channel"', html)
         self.assertIn("visible-count", html)
 
-    def test_draft_only(self):
-        draft = "---\ntitle: t\n---\n\nFirst message <@1> here.\n\n---\n\nSecond message\nhttps://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=1&hm=a\n"
-        html = self.html_for(draft=draft)
+    def test_draft_record_renders_cards(self):
+        draft = (
+            "---\ntitle: t\n---\n\nFirst message from <@900000000000000100> here.\n\n---\n\n"
+            "Second message\nhttps://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=1&hm=a\n"
+        )
+        html = self.html_for(draft=draft, items=sample_items())
         self.assertIn("Draft message cards", html)
-        self.assertNotIn("Shortlist &amp; candidates", html)
+        self.assertIn("Shortlist &amp; candidates", html)
         self.assertIn("Message 1 of 2", html)
         self.assertIn("Message 2 of 2", html)
         self.assertIn("Copy message 1", html)
         self.assertIn("Copy all", html)
         self.assertIn("<video controls", html)
         self.assertEqual(html.count('class="btn copy"'), 2)
-
-    def test_combined_render(self):
-        draft = "one\n\n---\n\ntwo\n\n---\n\nthree\n"
-        html = self.html_for(draft=draft, items=sample_items())
-        self.assertIn("Draft message cards", html)
-        self.assertIn("Shortlist &amp; candidates", html)
-        self.assertIn("Message 3 of 3", html)
-        self.assertEqual(html.count('class="btn copy"'), 3)
         self.assertIn('data-pick="900000000000000001"', html)
         self.assertIn('data-note="900000000000000001"', html)
         self.assertIn("bndc-review:", html)
+
+    def test_mentions_resolve_to_short_names(self):
+        draft = "thanks <@900000000000000100> for the guide\n"
+        html = self.html_for(draft=draft, items=sample_items())
+        self.assertIn(">@WAS</span>", html)
+        self.assertNotIn("&lt;@900000000000000100&gt;", html)
+
+    def test_unknown_mention_falls_back_to_raw_id(self):
+        html = self.html_for(draft="thanks <@424242> for the guide\n")
+        self.assertIn("&lt;@424242&gt;", html)
+
+    def test_link_forms_render(self):
+        draft = (
+            "[Guide](<https://huggingface.co/x/y.md>) · [Model](https://huggingface.co/x/m)\n"
+            "auto <https://github.com/kent/repo> and bare https://example.com/a).\n"
+        )
+        html = self.html_for(draft=draft)
+        self.assertIn('<a href="https://huggingface.co/x/y.md" target="_blank" rel="noopener">Guide</a>', html)
+        self.assertIn('<a href="https://huggingface.co/x/m" target="_blank" rel="noopener">Model</a>', html)
+        self.assertIn('<a href="https://github.com/kent/repo" target="_blank" rel="noopener">github.com/kent/repo</a>', html)
+        self.assertIn('<a href="https://example.com/a" target="_blank" rel="noopener">example.com/a</a>)', html)
+
+    def test_post_before_banner_uses_earliest_expiry(self):
+        soon = datetime.now(timezone.utc) + timedelta(hours=1)
+        later = soon + timedelta(days=3)
+        draft = (
+            f"one https://cdn.discordapp.com/a/b.mp4?ex={ex_for(later)}&is=1\n\n---\n\n"
+            f"two https://cdn.discordapp.com/a/c.mp4?ex={ex_for(soon)}&is=1\n"
+        )
+        html = self.html_for(draft=draft)
+        self.assertIn(f"<b>Post before {expiry_stamp(soon)}</b>", html)
+        self.assertIn('class="banner warn"', html)
+
+    def test_no_banner_without_media_expiry(self):
+        html = self.html_for(draft="just prose, no media\n")
+        self.assertNotIn('class="banner', html)
+
+    def test_shortlist_pill_is_active_by_default(self):
+        html = self.html_for(items=sample_items())
+        self.assertIn('data-filter="shortlist" aria-pressed="true"', html)
+        self.assertIn('data-filter="all" aria-pressed="false"', html)
+        self.assertIn('data-shortlist="1"', html)
+        self.assertIn('data-shortlist="0"', html)
+        self.assertIn("★ Pom reacted", html)
+
+    def test_empty_shortlist_falls_back_to_all(self):
+        items = sample_items()
+        for item in items["items"]:
+            item["shortlist"] = False
+        html = self.html_for(items=items)
+        self.assertIn('data-filter="all" aria-pressed="true"', html)
+        self.assertIn('data-filter="shortlist" aria-pressed="false"', html)
+
+    def test_picked_counter_id_is_unique(self):
+        draft = "hello\n"
+        html = self.html_for(draft=draft, items=sample_items())
+        self.assertEqual(html.count('id="picked-count"'), 1)
 
     def test_empty_run_dir(self):
         html = self.html_for()
@@ -535,86 +892,830 @@ class ReviewRenderTests(unittest.TestCase):
         self.assertIn('<option value="minimax_h3_gens">', html)
         self.assertIn('<option value="chatter">', html)
 
+    def test_local_draft_md_is_not_a_draft_source(self):
+        (self.run_dir / "draft.md").write_text("stale local draft\n", encoding="utf-8")
+        self.html_for(items=sample_items())
+        html = (self.run_dir / "review.html").read_text(encoding="utf-8")
+        self.assertNotIn("Draft message cards", html)
+        self.assertNotIn("stale local draft", html)
+
 
 # --------------------------------------------------------------------------- #
-# CLI
+# committed update records + close-last / diff-last
+# --------------------------------------------------------------------------- #
+
+UPDATE_TEXT = """# Banodoco Update — 2026-12-27
+
+**Channel:** bndc-updates
+**Formats:** showcase
+**Date:** 2026-12-27
+**Status:** draft
+
+<!-- messages:start -->
+Hey @everyone, welcome!
+
+First message body.
+
+---
+
+Second <@123> message with a link https://example.com/a
+<!-- messages:end -->
+
+## Sources
+
+| Msg | Creator | Source permalink / URL | Media |
+|---|---|---|---|
+| 1 | someone | https://example.com/a | `clip.mp4` |
+"""
+
+
+class UpdateRecordParsingTests(unittest.TestCase):
+    def test_markers_extract_only_the_messages(self):
+        parsed = review.parse_draft(UPDATE_TEXT)
+        self.assertEqual(len(parsed["messages"]), 2)
+        self.assertTrue(parsed["messages"][0].startswith("Hey @everyone"))
+        self.assertIn("Second <@123> message", parsed["messages"][1])
+        for stripped in ("Banodoco Update", "**Channel:**", "## Sources", "messages:start"):
+            self.assertNotIn(stripped, parsed["body"])
+
+    def test_markers_are_not_treated_as_placeholders(self):
+        report = bu.validate_draft(review.parse_draft(UPDATE_TEXT)["messages"])
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["message_count"], 2)
+
+    def test_html_comment_inside_message_still_blocks(self):
+        text = UPDATE_TEXT.replace("First message body.", "First <!-- trim me --> body.")
+        report = bu.validate_draft(review.parse_draft(text)["messages"])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("placeholder" in error for error in report["errors"]), report["errors"])
+
+    def test_markerless_body_is_unchanged(self):
+        self.assertEqual(review.extract_messages_block("no markers here"), "no markers here")
+        # An unpaired marker leaves the text untouched, so a plain draft never breaks.
+        self.assertEqual(
+            review.extract_messages_block("a\n<!-- messages:start -->\nb"),
+            "a\n<!-- messages:start -->\nb",
+        )
+
+    def test_set_status_and_messages_block_round_trip(self):
+        updated = bu.set_status(UPDATE_TEXT, "posted")
+        self.assertIn("**Status:** posted", updated)
+        self.assertNotIn("**Status:** draft", updated)
+
+        replaced = bu.replace_messages_block(UPDATE_TEXT, ["one", "two"])
+        self.assertIn("<!-- messages:start -->\none\n\n---\n\ntwo\n<!-- messages:end -->", replaced)
+        self.assertIn("## Sources", replaced)
+
+    def test_status_helpers_reject_records_without_status(self):
+        with self.assertRaises(ValueError):
+            bu.set_status("# nothing here", "posted")
+        with self.assertRaises(ValueError):
+            bu.replace_messages_block("no markers", ["x"])
+
+    def test_durable_text_swaps_signed_urls_for_permalinks(self):
+        signed = "clip https://cdn.discordapp.com/a/b.mp4?ex=6b267b11&is=1&hm=a end"
+        durable = bu.durable_message_text(signed, 9001)
+        self.assertEqual(
+            durable,
+            "clip [posted media]("
+            f"{bu.permalink(bu.CHANNEL_UPDATES, 9001)}) end",
+        )
+        self.assertEqual(bu.durable_message_text("plain https://example.com/x", 1),
+                         "plain https://example.com/x")
+
+    def test_record_posted_permalinks_is_idempotent(self):
+        links = ["https://discord.com/channels/1/2/3"]
+        once = bu.record_posted_permalinks(UPDATE_TEXT, links)
+        twice = bu.record_posted_permalinks(once, links)
+        self.assertEqual(once, twice)
+        self.assertIn(bu.POSTED_HEADER, once)
+        self.assertEqual(once.count(links[0]), 1)
+
+    def test_candidates_markdown_has_no_dictation_section(self):
+        payload = {
+            "run_dir": "x",
+            "generated_at": "2026-12-27T00:00:00Z",
+            "guild_id": 1,
+            "curator_id": 2,
+            "window": {"since": "2026-12-20T00:00:00Z", "until": "2026-12-27T00:00:00Z"},
+            "counts": {"items": 0, "shortlist": 0, "pom_reacted": 0, "live_updates": 0,
+                       "daily_summaries": 0, "highlights": 0},
+            "warnings": [],
+            "items": [],
+        }
+        text = bu.render_candidates(payload, window=(bu.parse_iso("2026-12-20T00:00:00Z"),
+                                                     bu.parse_iso("2026-12-27T00:00:00Z")))
+        self.assertNotIn("Dictation", text)
+        self.assertNotIn("§D", text)
+        self.assertIn("§C Media map", text)
+        self.assertIn("Shortlist: 0 items", text)
+
+
+class CloseLastTests(unittest.TestCase):
+    RECORD = UPDATE_TEXT
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.updates = self.root / "updates"
+        self.updates.mkdir()
+        self.record = self.updates / "2026-12-27.md"
+        self.record.write_text(self.RECORD, encoding="utf-8")
+        self.posted = [
+            message(
+                9001,
+                channel_id=bu.CHANNEL_UPDATES,
+                author_id=bu.CURATOR_ID,
+                content=(
+                    "Hey @everyone, welcome!\n\nFirst message body, tidied up."
+                ),
+                created_at="2026-12-27T10:00:00+00:00",
+            ),
+            message(
+                9002,
+                channel_id=bu.CHANNEL_UPDATES,
+                author_id=bu.CURATOR_ID,
+                content=(
+                    "Second <@123> message with a link https://example.com/a\n"
+                    "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=1&hm=a"
+                ),
+                created_at="2026-12-27T10:05:00+00:00",
+            ),
+        ]
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_close(self, *extra, hive=None):
+        fake = hive if hive is not None else FakeHive(messages=self.posted)
+        with mock.patch.object(bu, "hive_from_env", return_value=fake):
+            return run_cli(["close-last", "--updates-dir", str(self.updates), *extra])
+
+    def test_archives_posted_chain_and_flips_status(self):
+        code, out, err = self.run_close()
+        self.assertEqual(code, 0, err)
+        self.assertIn("posted chain: 2 message(s)", out)
+
+        text = self.record.read_text(encoding="utf-8")
+        self.assertIn("**Status:** posted", text)
+        self.assertNotIn("**Status:** draft", text)
+        self.assertIn("First message body, tidied up.", text)
+        # Signed CDN URLs become durable permalinks; the permalinks get recorded.
+        self.assertIn("[posted media](" + bu.permalink(bu.CHANNEL_UPDATES, 9002) + ")", text)
+        self.assertNotIn("?ex=6b267b11", text)
+        self.assertIn(bu.POSTED_HEADER, text)
+        self.assertIn(bu.permalink(bu.CHANNEL_UPDATES, 9001), text)
+        self.assertIn("## Sources", text)
+        # The word-level diff is what the human reads.
+        self.assertIn("--- message 1", out)
+
+    def test_dry_run_writes_nothing(self):
+        before = self.record.read_text(encoding="utf-8")
+        code, out, err = self.run_close("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("dry run", out)
+        self.assertEqual(self.record.read_text(encoding="utf-8"), before)
+
+    def test_nothing_posted_guides_towards_mark_skipped(self):
+        code, _, err = self.run_close(hive=FakeHive())
+        self.assertEqual(code, 1)
+        self.assertIn("--mark-skipped", err)
+        self.assertIn("**Status:** draft", self.record.read_text(encoding="utf-8"))
+
+    def test_mark_skipped_closes_abandoned_draft(self):
+        code, out, err = self.run_close("--mark-skipped", hive=FakeHive())
+        self.assertEqual(code, 0, err)
+        self.assertIn("skipped", out)
+        self.assertIn("**Status:** skipped", self.record.read_text(encoding="utf-8"))
+
+    def test_posts_before_the_record_date_are_ignored(self):
+        stale = [dict(row, created_at="2026-12-20T10:00:00+00:00") for row in self.posted]
+        code, _, err = self.run_close(hive=FakeHive(messages=stale))
+        self.assertEqual(code, 1)
+        self.assertIn("--mark-skipped", err)
+
+    def test_no_draft_record(self):
+        self.record.write_text(self.RECORD.replace("**Status:** draft", "**Status:** posted"),
+                               encoding="utf-8")
+        code, _, err = self.run_close()
+        self.assertEqual(code, 1)
+        self.assertIn("no draft record", err)
+
+    def test_find_latest_draft_document_skips_posted_and_readme(self):
+        (self.updates / "README.md").write_text("# records\n", encoding="utf-8")
+        (self.updates / "2026-12-20.md").write_text(
+            self.RECORD.replace("2026-12-27", "2026-12-20").replace("draft", "posted"),
+            encoding="utf-8",
+        )
+        self.assertEqual(bu.find_latest_draft_document(self.updates), self.record)
+        self.assertEqual(bu.draft_status(self.RECORD), "draft")
+        self.assertIsNone(bu.draft_status("# no status"))
+        self.assertIsNone(bu.find_latest_draft_document(self.root / "nope"))
+
+
+class DiffLastTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.updates = self.root / "updates"
+        self.updates.mkdir()
+        self.posted = [
+            message(9001, channel_id=555, author_id=999, content="Hello there everyone",
+                    created_at="2026-12-27T10:00:00+00:00"),
+            message(9002, channel_id=555, author_id=999, content="Second message here",
+                    created_at="2026-12-27T10:05:00+00:00"),
+        ]
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_diff(self, *extra, hive=None):
+        fake = hive if hive is not None else FakeHive(messages=self.posted)
+        args = ["diff-last", "--updates-dir", str(self.updates), "--channel-id", "555",
+                "--curator-id", "999", *extra]
+        with mock.patch.object(bu, "hive_from_env", return_value=fake):
+            code, out, err = run_cli(args)
+        return code, out, err, fake
+
+    def test_matches_record_by_posted_chain_date(self):
+        (self.updates / "2026-12-27.md").write_text(
+            "**Date:** 2026-12-27\n**Status:** draft\n\n"
+            "<!-- messages:start -->\nHello there folks\n\n---\n\nSecond message here\n"
+            "<!-- messages:end -->\n",
+            encoding="utf-8",
+        )
+        (self.updates / "2026-12-31.md").write_text("**Status:** draft\nnewer unrelated draft\n",
+                                                    encoding="utf-8")
+        code, out, err, fake = self.run_diff()
+        self.assertEqual(code, 0, err)
+        self.assertIn("2026-12-27.md", out)
+        self.assertIn("--- message 1 (draft vs posted)", out)
+        self.assertIn("-folks", out)
+        self.assertIn("+everyone", out)
+        params = fake.calls_for("discord_messages")[0]
+        self.assertEqual(params["channel_id"], "eq.555")
+        self.assertEqual(params["author_id"], "eq.999")
+
+    def test_shows_posted_chain_when_no_record(self):
+        code, out, err, _ = self.run_diff()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Hello there everyone", out)
+        self.assertIn("no draft record", err)
+
+    def test_no_posted_chain(self):
+        code, _, err, _ = self.run_diff(hive=FakeHive())
+        self.assertEqual(code, 1)
+        self.assertIn("No posted messages", err)
+
+    def test_explicit_draft_wins(self):
+        draft = self.root / "custom.md"
+        draft.write_text("Hello there everyone\n\n---\n\nSecond message here\n", encoding="utf-8")
+        code, out, err, _ = self.run_diff("--draft", str(draft))
+        self.assertEqual(code, 0, err)
+        self.assertIn("No differences", out)
+
+    def test_word_diff_is_readable(self):
+        draft = self.root / "d.md"
+        draft.write_text("Hello there you all\n", encoding="utf-8")
+        code, out, err, _ = self.run_diff("--draft", str(draft))
+        self.assertEqual(code, 0, err)
+        self.assertIn("--- message 1 (draft vs posted)", out)
+        self.assertIn("-you", out)
+        self.assertIn("+everyone", out)
+
+
+# --------------------------------------------------------------------------- #
+# draft resolution
 # --------------------------------------------------------------------------- #
 
 
-class CliTests(unittest.TestCase):
-    def run_cli(self, argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = bu.main(argv)
-        return code, out.getvalue(), err.getvalue()
+class ResolveDraftPathTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        # A date with no record in the real repository, so a cwd fallback cannot
+        # accidentally satisfy an assertion here.
+        self.run = self.root / ".local" / "2027-01-05"
+        self.run.mkdir(parents=True)
+        self.updates = self.root / "updates"
+        self.updates.mkdir()
+        self.record = self.updates / "2027-01-05.md"
 
-    def test_validate_passes_clean_draft(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp)
-            (run / "draft.md").write_text(
-                "---\ntitle: t\n---\n\nHello <@123>, welcome!\n\n---\n\nSecond message.\n",
-                encoding="utf-8",
-            )
-            code, out, err = self.run_cli(["validate", str(run)])
-            self.assertEqual(code, 0, err)
-            self.assertIn("validate: OK", out)
-            self.assertIn("messages: 2", out)
+    def tearDown(self):
+        self._tmp.cleanup()
 
-    def test_validate_blocks_placeholder(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp)
-            (run / "draft.md").write_text("Hello\n\n[PICK: something]\n", encoding="utf-8")
-            code, _, err = self.run_cli(["validate", str(run)])
-            self.assertEqual(code, 1)
-            self.assertIn("FAILED", err)
-            self.assertIn("placeholder", err)
+    def test_run_folder_resolves_to_updates_record(self):
+        self.record.write_text("**Status:** draft\n", encoding="utf-8")
+        self.assertEqual(bu.resolve_draft_path(self.run), self.record)
 
-    def test_validate_nitro_flag(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp)
-            (run / "draft.md").write_text("x" * 2500 + "\n", encoding="utf-8")
-            code, _, _ = self.run_cli(["validate", str(run)])
-            self.assertEqual(code, 1)
-            code, out, err = self.run_cli(["validate", str(run), "--nitro"])
-            self.assertEqual(code, 0, err)
+    def test_local_draft_md_is_never_preferred(self):
+        (self.run / "draft.md").write_text("stale\n", encoding="utf-8")
+        self.assertIsNone(bu.resolve_draft_path(self.run))
+        self.record.write_text("**Status:** draft\n", encoding="utf-8")
+        self.assertEqual(bu.resolve_draft_path(self.run), self.record)
+
+    def test_direct_file_and_explicit_draft(self):
+        self.record.write_text("**Status:** draft\n", encoding="utf-8")
+        self.assertEqual(bu.resolve_draft_path(self.record), self.record)
+        other = self.root / "explicit.md"
+        other.write_text("x\n", encoding="utf-8")
+        self.assertEqual(bu.resolve_draft_path(self.run, draft=other), other)
+        self.assertIsNone(bu.resolve_draft_path(self.run, draft=self.root / "missing.md"))
+
+    def test_candidates_include_repo_relative_dir(self):
+        candidates = review.draft_candidates(self.run)
+        self.assertEqual(candidates[0], self.record)
+        self.assertIn(Path("updates") / "2027-01-05.md", candidates)
+
+    def test_validate_run_folder_uses_record(self):
+        self.record.write_text(UPDATE_TEXT, encoding="utf-8")
+        code, out, err = run_cli(["validate", str(self.run), "--offline"])
+        self.assertEqual(code, 0, err)
+        self.assertIn(str(self.record), out)
+        self.assertIn("messages: 2", out)
 
     def test_validate_missing_draft(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            code, _, err = self.run_cli(["validate", tmp])
-            self.assertEqual(code, 2)
-            self.assertIn("no draft found", err)
-            self.assertIn("draft.md", err)
+        code, _, err = run_cli(["validate", str(self.run), "--offline"])
+        self.assertEqual(code, 2)
+        self.assertIn("no draft found", err)
+        self.assertIn("updates", err)
 
     def test_render_subcommand_writes_html(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp)
-            (run / "draft.md").write_text("hello\n", encoding="utf-8")
-            code, out, err = self.run_cli(["render", str(run)])
-            self.assertEqual(code, 0, err)
-            self.assertIn("review.html", out)
-            self.assertTrue((run / "review.html").is_file())
-
-    def test_help_lists_every_subcommand(self):
-        parser = bu.build_parser()
-        text = parser.format_help()
-        for command in (
-            "collect", "check-members", "diff-last", "stage", "refresh",
-            "fetch-x", "creator-posts", "render", "validate",
-        ):
-            self.assertIn(command, text)
-
-    def test_no_embedded_secrets_or_personal_paths(self):
-        source = (SCRIPTS / "bndc_update.py").read_text(encoding="utf-8")
-        self.assertNotIn("sb_publishable_", source)
-        self.assertNotIn("supabase.co", source)
-        self.assertNotIn("/Users/peteromalley", source)
-        review_source = (SCRIPTS / "review.py").read_text(encoding="utf-8")
-        self.assertNotIn("/Users/peteromalley", review_source)
-        self.assertNotIn("sb_publishable_", review_source)
+        self.record.write_text("hello\n", encoding="utf-8")
+        code, out, err = run_cli(["render", str(self.run)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("review.html", out)
+        self.assertTrue((self.run / "review.html").is_file())
 
 
 # --------------------------------------------------------------------------- #
-# fetch-x: URL parsing
+# validate: network-gated checks
+# --------------------------------------------------------------------------- #
+
+
+class ValidateCliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.run = self.root / ".local" / "2026-12-18"
+        self.run.mkdir(parents=True)
+        self.record = self.root / "updates" / "2026-12-18.md"
+        self.record.parent.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, text: str) -> None:
+        self.record.write_text(text, encoding="utf-8")
+
+    def test_validate_passes_clean_draft(self):
+        self.write("---\ntitle: t\n---\n\nHello there, welcome!\n\n---\n\nSecond message.\n")
+        code, out, err = run_cli(["validate", str(self.run), "--offline"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("validate: OK", out)
+        self.assertIn("messages: 2", out)
+        self.assertIn("offline: privacy and URL checks skipped", out)
+
+    def test_validate_blocks_placeholder(self):
+        self.write("Hello\n\n[PICK: something]\n")
+        code, _, err = run_cli(["validate", str(self.run), "--offline"])
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED", err)
+        self.assertIn("placeholder", err)
+
+    def test_validate_blocks_malformed_mention_and_lowercase_media(self):
+        self.write("thanks <@CREATOR_A> for [media: clip.mp4]\n")
+        code, _, err = run_cli(["validate", str(self.run), "--offline"])
+        self.assertEqual(code, 1)
+        self.assertIn("malformed mention", err)
+        self.assertIn("[MEDIA", err)
+
+    def test_validate_nitro_flag(self):
+        self.write("x" * 2500 + "\n")
+        code, _, _ = run_cli(["validate", str(self.run), "--offline"])
+        self.assertEqual(code, 1)
+        code, out, err = run_cli(["validate", str(self.run), "--nitro", "--offline"])
+        self.assertEqual(code, 0, err)
+
+    def test_online_checks_run_by_default_and_fail_on_dead_media(self):
+        self.write(f"clip https://cdn.discordapp.com/a/b.mp4?ex={ex_for(datetime.now(timezone.utc) + timedelta(days=30))}&is=1\n")
+        with mock.patch.object(bu, "verify_url", return_value="HTTP 404"):
+            code, _, err = run_cli(["validate", str(self.run)])
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 404", err)
+
+    def test_online_expired_media_fails(self):
+        self.write("clip https://cdn.discordapp.com/a/b.mp4?ex=00000001\n")
+        with mock.patch.object(bu, "verify_url", return_value="200"):
+            code, _, err = run_cli(["validate", str(self.run)])
+        self.assertEqual(code, 1)
+        self.assertIn("expired", err)
+
+    def test_offline_skips_the_network_entirely(self):
+        self.write("clip https://cdn.discordapp.com/a/b.mp4?ex=00000001 and ping <@123>\n")
+        with mock.patch.object(bu, "hive_from_env", side_effect=AssertionError("no network")):
+            with mock.patch.object(bu, "verify_url", side_effect=AssertionError("no network")):
+                code, out, err = run_cli(["validate", str(self.run), "--offline"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("offline:", out)
+
+    def test_privacy_check_blocks_unverified_ping(self):
+        self.write("thanks <@123> for this\n")
+        hive = FakeHive(members=[])
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, _, err = run_cli(["validate", str(self.run)])
+        self.assertEqual(code, 1)
+        self.assertIn("unverified", err)
+
+    def test_privacy_check_passes_allowed_ping(self):
+        self.write("thanks <@123> for this\n")
+        hive = FakeHive(members=[{"member_id": 123, "username": "was", "server_nick": "WAS",
+                                  "include_in_updates": True, "allow_content_sharing": True}])
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, out, err = run_cli(["validate", str(self.run)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("validate: OK", out)
+
+    def test_deprecated_flags_are_accepted_no_ops(self):
+        self.write("hello <@1>\n")
+        with mock.patch.object(bu, "hive_from_env", return_value=FakeHive()):
+            code, _, err = run_cli(
+                ["validate", str(self.run), "--check-urls", "--check-privacy"]
+            )
+        self.assertEqual(code, 1)  # <@1> is still an unknown member, not a crash
+        self.assertIn("unverified", err)
+
+
+# --------------------------------------------------------------------------- #
+# check-members CLI
+# --------------------------------------------------------------------------- #
+
+
+class CheckMembersCliTests(unittest.TestCase):
+    ROWS = [
+        {"member_id": 111, "username": "was", "global_name": "WAS", "server_nick": "WAS",
+         "include_in_updates": True, "allow_content_sharing": True},
+        {"member_id": 222, "username": "kenta_777", "global_name": "Kenta",
+         "server_nick": "kenta_777", "include_in_updates": True, "allow_content_sharing": True},
+    ]
+
+    def run_checks(self, *queries):
+        hive = FakeHive(members=self.ROWS)
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            return run_cli(["check-members", *queries, "--json"])
+
+    def test_exact_match_resolves_allowed(self):
+        code, out, _ = self.run_checks("WAS")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "allowed")
+        self.assertEqual(payload["match_type"], "exact")
+        self.assertEqual(payload["member_id"], 111)
+
+    def test_ambiguous_partial_never_looks_allowed(self):
+        code, out, _ = self.run_checks("kent")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "ambiguous")
+        self.assertEqual(payload["match_type"], "partial")
+        self.assertIsNone(payload["member_id"])
+        self.assertEqual([c["username"] for c in payload["candidates"]], ["kenta_777"])
+
+    def test_unknown_query_is_unverified(self):
+        code, out, _ = self.run_checks("nobody")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["status"], "unverified")
+        self.assertEqual(payload["candidates"], [])
+
+    def test_multiple_queries_return_a_list(self):
+        code, out, _ = self.run_checks("WAS", "kent")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual([entry["query"] for entry in payload], ["WAS", "kent"])
+
+    def test_text_output_lists_candidates(self):
+        hive = FakeHive(members=self.ROWS)
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, out, _ = run_cli(["check-members", "kent"])
+        self.assertEqual(code, 0)
+        self.assertIn("kent: ambiguous", out)
+        self.assertIn("candidate: 222", out)
+
+
+# --------------------------------------------------------------------------- #
+# collect: window, noisy channels, shortlist
+# --------------------------------------------------------------------------- #
+
+
+class CollectTests(unittest.TestCase):
+    ROWS = [
+        message(1001, channel_id=10, author_id=901, content="epic H3 clip", reactions=40,
+                created_at="2026-12-18T10:00:00+00:00"),
+        message(1002, channel_id=11, author_id=902, content="welcome me", reactions=99,
+                created_at="2026-12-18T11:00:00+00:00"),
+        message(1003, channel_id=12, author_id=903, content="nsfw chatter", reactions=50,
+                created_at="2026-12-18T12:00:00+00:00"),
+        message(1004, channel_id=13, author_id=904, content="daily summary", reactions=5,
+                created_at="2026-12-18T13:00:00+00:00"),
+    ]
+    CHANNELS = {10: "top_gens", 11: "introductions", 12: "nsfw", 13: "daily_summaries"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.run = Path(self._tmp.name) / ".local" / "2026-12-18"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def collect(self, hive, *extra):
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, out, err = run_cli([
+                "collect", "--run-dir", str(self.run),
+                "--since", "2026-12-18T00:00:00Z", "--until", "2026-12-19T00:00:00Z", *extra,
+            ])
+        return code, out, err
+
+    def payload(self) -> dict:
+        return json.loads((self.run / "items.json").read_text(encoding="utf-8"))
+
+    def test_noisy_channels_excluded_and_shortlist_tagged(self):
+        hive = FakeHive(
+            messages=self.ROWS,
+            reaction_log=[{"message_id": 1001, "user_id": bu.CURATOR_ID, "emoji": "🔥",
+                           "action": "add", "created_at": "2026-12-18T10:05:00+00:00"}],
+            reactions=[{"message_id": 1001, "user_id": bu.CURATOR_ID, "emoji": "🔥",
+                        "removed_at": None}],
+            channels=self.CHANNELS,
+        )
+        code, out, err = self.collect(hive)
+        self.assertEqual(code, 0, err)
+
+        payload = self.payload()
+        names = {item["channel_name"] for item in payload["items"]}
+        self.assertNotIn("introductions", names)
+        self.assertNotIn("nsfw", names)
+        self.assertIn("top_gens", names)
+
+        shortlisted = [item for item in payload["items"] if item["shortlist"]]
+        self.assertEqual([item["message_id"] for item in shortlisted], [1001, 1004])
+        self.assertEqual(shortlisted[0]["shortlist_reason"], "Pom reacted")
+        self.assertEqual(payload["counts"]["shortlist"], 2)
+        self.assertEqual(payload["mentions"]["901"], "user 901")
+
+        html = (self.run / "review.html").read_text(encoding="utf-8")
+        self.assertIn('data-filter="shortlist" aria-pressed="true"', html)
+
+    def test_include_noisy_keeps_them(self):
+        hive = FakeHive(messages=self.ROWS, channels=self.CHANNELS)
+        code, out, err = self.collect(hive, "--include-noisy")
+        self.assertEqual(code, 0, err)
+        names = {item["channel_name"] for item in self.payload()["items"]}
+        self.assertIn("introductions", names)
+        self.assertIn("nsfw", names)
+
+    def test_window_defaults_to_last_posted_chain(self):
+        hive = FakeHive(
+            messages=self.ROWS
+            + [message(2001, channel_id=bu.CHANNEL_UPDATES, author_id=bu.CURATOR_ID,
+                       content="last update", created_at="2026-12-17T09:30:00+00:00")],
+            channels=self.CHANNELS,
+        )
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, out, err = run_cli(["collect", "--run-dir", str(self.run), "--until",
+                                      "2026-12-19T00:00:00Z"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.payload()["window"]["since"], "2026-12-17T09:30:00Z")
+
+    def test_window_falls_back_to_seven_days(self):
+        hive = FakeHive(messages=self.ROWS, channels=self.CHANNELS)
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, out, err = run_cli(["collect", "--run-dir", str(self.run), "--until",
+                                      "2026-12-19T00:00:00Z"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("defaulting to 7 days", err)
+        self.assertEqual(self.payload()["window"]["since"], "2026-12-12T00:00:00Z")
+
+    def test_explicit_days_wins(self):
+        hive = FakeHive(messages=self.ROWS, channels=self.CHANNELS)
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, out, err = run_cli(["collect", "--run-dir", str(self.run), "--days", "3",
+                                      "--until", "2026-12-19T00:00:00Z"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.payload()["window"]["since"], "2026-12-16T00:00:00Z")
+
+    def test_run_folder_layout_matches_the_documented_artefacts(self):
+        hive = FakeHive(messages=self.ROWS, channels=self.CHANNELS)
+        code, out, err = self.collect(hive)
+        self.assertEqual(code, 0, err)
+        for name in ("items.json", "candidates.md", "review.html"):
+            self.assertTrue((self.run / name).is_file(), name)
+        for folder in ("transcripts", "media"):
+            self.assertTrue((self.run / folder).is_dir(), folder)
+        candidates = (self.run / "candidates.md").read_text(encoding="utf-8")
+        for section in ("§A Hivemind highlights", "§B Pom reactions", "§C Media map + privacy audit"):
+            self.assertIn(section, candidates)
+
+    def test_render_picks_up_the_committed_record(self):
+        record = Path(self._tmp.name) / "updates" / "2026-12-18.md"
+        record.parent.mkdir(parents=True)
+        record.write_text("<!-- messages:start -->\nhello from the record\n<!-- messages:end -->\n",
+                          encoding="utf-8")
+        hive = FakeHive(messages=self.ROWS, channels=self.CHANNELS)
+        code, out, err = self.collect(hive)
+        self.assertEqual(code, 0, err)
+        self.assertIn(str(record), out)
+        self.assertIn("hello from the record",
+                      (self.run / "review.html").read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------- #
+# stage / refresh: token plumbing and Discord REST upload
+# --------------------------------------------------------------------------- #
+
+
+class FakeResponse:
+    def __init__(self, payload: dict):
+        self._payload = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class UploadToStageTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.file = Path(self._tmp.name) / "clip.mp4"
+        self.file.write_bytes(b"\x00\x01binary")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_multipart_upload_returns_message_metadata(self):
+        captured = {}
+
+        def fake_urlopen(request, timeout=None):
+            captured["request"] = request
+            return FakeResponse({
+                "id": "555",
+                "channel_id": "1320120559425818655",
+                "attachments": [{"url": "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1",
+                                 "filename": "clip.mp4"}],
+            })
+
+        with mock.patch.object(bu.urllib.request, "urlopen", side_effect=fake_urlopen):
+            staged = bu.upload_to_stage(self.file, 1320120559425818655, "caption here", token="tok")
+
+        request = captured["request"]
+        self.assertEqual(request.full_url, f"{bu.DISCORD_API}/channels/1320120559425818655/messages")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Authorization"), "Bot tok")
+        self.assertIn("multipart/form-data; boundary=", request.get_header("Content-type"))
+        body = request.data
+        self.assertIn(b'name="content"', body)
+        self.assertIn(b"caption here", body)
+        self.assertIn(b'filename="clip.mp4"', body)
+        self.assertIn(b"\x00\x01binary", body)
+
+        self.assertEqual(staged["message_id"], "555")
+        self.assertEqual(staged["filename"], "clip.mp4")
+        self.assertEqual(
+            staged["permalink"],
+            bu.permalink(1320120559425818655, "555"),
+        )
+        self.assertIn("cdn.discordapp.com", staged["url"])
+
+    def test_upload_without_token_prints_hint(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            staged = bu.upload_to_stage(self.file, 1, token=None)
+        self.assertIsNone(staged)
+        self.assertIn(bu.BOT_TOKEN_CMD_ENV, err.getvalue())
+        self.assertIn("railway variables --json", err.getvalue())
+
+    def test_upload_reports_http_errors(self):
+        def boom(request, timeout=None):
+            raise bu.urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, io.BytesIO(b"nope"))
+
+        err = io.StringIO()
+        with mock.patch.object(bu.urllib.request, "urlopen", side_effect=boom):
+            with contextlib.redirect_stderr(err):
+                staged = bu.upload_to_stage(self.file, 1, token="tok")
+        self.assertIsNone(staged)
+        self.assertIn("403", err.getvalue())
+
+    def test_missing_file_is_a_clean_error(self):
+        with self.assertRaises(SystemExit):
+            bu.upload_to_stage(Path(self._tmp.name) / "nope.mp4", 1, token="tok")
+
+    def test_cmd_stage_prints_permalink(self):
+        self.assertEqual(bu.BOT_TOKEN_ENV, "DISCORD_BOT_TOKEN")
+        with mock.patch.object(bu, "resolve_bot_token", return_value="tok"):
+            with mock.patch.object(bu, "upload_to_stage",
+                                   return_value={"url": "https://cdn/x.mp4", "filename": "clip.mp4",
+                                                 "message_id": "555", "channel_id": "1",
+                                                 "permalink": "https://discord.com/channels/1/1/555"}):
+                code, out, err = run_cli(["stage", str(self.file), "--caption", "hi"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("https://cdn/x.mp4", out)
+        self.assertIn("https://discord.com/channels/1/1/555", out)
+
+    def test_cmd_stage_without_token_exits_two(self):
+        with mock.patch.object(bu, "resolve_bot_token", return_value=None):
+            code, _, err = run_cli(["stage", str(self.file)])
+        self.assertEqual(code, 2)
+        self.assertIn(bu.BOT_TOKEN_CMD_ENV, err)
+
+
+class FetchXStageTests(unittest.TestCase):
+    TWEET = {
+        "id": "2136696213718090081",
+        "vxtwitter_url": "https://vxtwitter.com/Alissonerdx/status/2136696213718090081",
+        "author": {"name": "NRDX", "handle": "Alissonerdx"},
+        "text": "Motion Transfer v2.0",
+        "created_at": "Sat Dec 26 05:30:49 +0000 2026",
+        "links": [],
+        "media": [{"url": "https://video.twimg.com/a.mp4", "kind": "video"}],
+    }
+    URL = "https://x.com/Alissonerdx/status/2136696213718090081"
+    STAGED = {
+        "url": "https://cdn.discordapp.com/attachments/1/2/x.mp4?ex=1",
+        "filename": "x.mp4",
+        "message_id": "777",
+        "channel_id": "1320120559425818655",
+        "permalink": "https://discord.com/channels/1076117621407223829/1320120559425818655/777",
+    }
+
+    def fetch(self, *extra):
+        with mock.patch.object(bu, "fetch_tweet", return_value=dict(self.TWEET)):
+            with mock.patch.object(bu, "download_tweet_media",
+                                   return_value=[{"url": "https://video.twimg.com/a.mp4",
+                                                  "kind": "video", "path": "/tmp/x.mp4",
+                                                  "download": "/tmp/x.mp4", "bytes": 10}]):
+                with mock.patch.object(bu, "upload_to_stage", return_value=self.STAGED) as upload:
+                    code, out, err = run_cli(["fetch-x", self.URL, "--stage", *extra])
+        return code, out, err, upload
+
+    def test_token_from_env_reaches_the_upload(self):
+        with mock.patch.dict(os.environ, {bu.BOT_TOKEN_ENV: "env-token"}, clear=True):
+            code, out, err, upload = self.fetch()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(upload.call_args.kwargs["token"], "env-token")
+        self.assertIn("staged: https://discord.com/channels/1076117621407223829/1320120559425818655/777", out)
+
+    def test_token_from_command_reaches_the_upload(self):
+        env = {bu.BOT_TOKEN_CMD_ENV: "printf 'cmd-token'"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            code, out, err, upload = self.fetch()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(upload.call_args.kwargs["token"], "cmd-token")
+
+    def test_missing_token_exits_two_with_hint(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(bu, "fetch_tweet", return_value=dict(self.TWEET)):
+                code, _, err = run_cli(["fetch-x", self.URL, "--stage"])
+        self.assertEqual(code, 2)
+        self.assertIn(bu.BOT_TOKEN_ENV, err)
+
+    def test_json_output_includes_staged_metadata(self):
+        with mock.patch.dict(os.environ, {bu.BOT_TOKEN_ENV: "tok"}, clear=True):
+            code, out, err, _ = self.fetch("--json")
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["staged"]["message_id"], "777")
+
+
+class RefreshTests(unittest.TestCase):
+    def test_discord_route_used_with_channel_and_token(self):
+        fresh = ["https://cdn.discordapp.com/attachments/1/2/x.mp4?ex=6b267b11"]
+        with mock.patch.object(bu, "resolve_bot_token", return_value="tok"):
+            with mock.patch.object(bu, "fetch_message_media", return_value=fresh) as fetch:
+                with mock.patch.object(bu, "verify_url", return_value="200"):
+                    code, out, err = run_cli(["refresh", "9001", "--channel-id", "555", "--json"])
+        self.assertEqual(code, 0, err)
+        fetch.assert_called_once_with("9001", 555, "tok")
+        payload = json.loads(out)
+        self.assertEqual(payload["source"], "discord")
+        self.assertEqual(payload["urls"][0]["url"], fresh[0])
+
+    def test_hivemind_route_without_channel(self):
+        with mock.patch.object(bu, "refresh_via_hivemind",
+                               return_value={"9001": ["https://cdn.discordapp.com/a.mp4"]}) as hive:
+            with mock.patch.object(bu, "verify_url", return_value="200"):
+                code, out, err = run_cli(["refresh", "9001"])
+        self.assertEqual(code, 0, err)
+        hive.assert_called_once_with(["9001"])
+        self.assertIn("source: hivemind", out)
+
+
+# --------------------------------------------------------------------------- #
+# fetch-x: URL parsing and payload normalisation
 # --------------------------------------------------------------------------- #
 
 
@@ -644,10 +1745,6 @@ class StatusUrlTests(unittest.TestCase):
         self.assertTrue(urls[0].startswith("https://api.fxtwitter.com/"))
         self.assertTrue(urls[1].startswith("https://api.vxtwitter.com/"))
 
-
-# --------------------------------------------------------------------------- #
-# fetch-x: payload normalisation
-# --------------------------------------------------------------------------- #
 
 FX_PAYLOAD = {
     "code": 200,
@@ -804,6 +1901,12 @@ class CreatorPostsTests(unittest.TestCase):
         urls = {m["url"] for m in post["media"]}
         self.assertIn("https://youtu.be/abc", urls)
         self.assertIn("https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11", urls)
+        self.assertTrue(post["has_media"])
+
+    def test_plain_link_only_post_is_not_media(self):
+        row = {**CREATOR_ROW, "content": "just https://youtu.be/abc", "attachments": []}
+        self.assertFalse(bu.shape_creator_post(row, "c")["has_media"])
+        self.assertTrue(bu.row_has_media(CREATOR_ROW))
 
     def test_shape_falls_back_to_channel_id(self):
         post = bu.shape_creator_post(CREATOR_ROW, None)
@@ -823,133 +1926,76 @@ class CreatorPostsTests(unittest.TestCase):
         params = bu.creator_posts_params("42", "2026-12-01T00:00:00+00:00", 25)
         self.assertEqual(params["author_id"], "eq.42")
         self.assertEqual(params["created_at"], "gte.2026-12-01T00:00:00+00:00")
-        self.assertEqual(params["order"], "created_at.desc")
+        self.assertEqual(params["order"], "created_at.desc,message_id.desc")
         self.assertEqual(params["limit"], 25)
         self.assertEqual(params["is_deleted"], "is.false")
+        self.assertNotIn("or", params)
+
+    def test_params_keyset_cursor(self):
+        params = bu.creator_posts_params(
+            "42", "2026-12-01T00:00:00+00:00", 100, before=("2026-12-20T10:00:00+00:00", 222)
+        )
+        self.assertEqual(
+            params["or"],
+            "(created_at.lt.2026-12-20T10:00:00+00:00,"
+            "and(created_at.eq.2026-12-20T10:00:00+00:00,message_id.lt.222))",
+        )
+
+    def test_media_only_paginates_before_the_limit(self):
+        text_only = [
+            message(1000 + index, author_id=42, content=f"words {index}",
+                    created_at=f"2026-12-20T09:{index:02d}:00+00:00")
+            for index in range(bu.CREATOR_PAGE)
+        ]
+        media_row = message(4000, author_id=42,
+                            content="watch https://cdn.discordapp.com/attachments/1/2/x.mp4?ex=1",
+                            created_at="2026-12-19T09:00:00+00:00")
+        hive = FakeHive(messages=text_only + [media_row])
+        warnings: list[str] = []
+        rows = bu.fetch_creator_posts(hive, 42, "2026-12-01T00:00:00+00:00", warnings,
+                                     limit=1, media_only=True)
+        self.assertEqual([row["message_id"] for row in rows if bu.row_has_media(row)], [4000])
+        self.assertEqual(len(hive.calls_for("discord_messages")), 2)
+        self.assertIn("or", hive.calls_for("discord_messages")[1])
 
     def test_since_uses_days_window(self):
         now = bu.parse_iso("2026-12-27T00:00:00Z")
         self.assertEqual(bu.creator_posts_since(14, now=now), "2026-12-13T00:00:00+00:00")
         self.assertEqual(bu.creator_posts_since(0, now=now), "2026-12-27T00:00:00+00:00")
 
-
-# --------------------------------------------------------------------------- #
-# committed update records (updates/YYYY-MM-DD.md)
-# --------------------------------------------------------------------------- #
-
-UPDATE_TEXT = """# Banodoco Update — 2026-12-27
-
-**Channel:** bndc-updates
-**Formats:** showcase
-**Date:** 2026-12-27
-**Status:** draft
-
-<!-- messages:start -->
-Hey @everyone, welcome!
-
-First message body.
-
----
-
-Second <@123> message with a link https://example.com/a
-<!-- messages:end -->
-
-## Sources
-
-| Msg | Creator | Source permalink / URL | Media |
-|---|---|---|---|
-| 1 | someone | https://example.com/a | `clip.mp4` |
-"""
-
-
-class UpdateRecordParsingTests(unittest.TestCase):
-    def test_markers_extract_only_the_messages(self):
-        parsed = review.parse_draft(UPDATE_TEXT)
-        self.assertEqual(len(parsed["messages"]), 2)
-        self.assertTrue(parsed["messages"][0].startswith("Hey @everyone"))
-        self.assertIn("Second <@123> message", parsed["messages"][1])
-        for stripped in ("Banodoco Update", "**Channel:**", "## Sources", "messages:start"):
-            self.assertNotIn(stripped, parsed["body"])
-
-    def test_markers_are_not_treated_as_placeholders(self):
-        report = bu.validate_draft(review.parse_draft(UPDATE_TEXT)["messages"])
-        self.assertTrue(report["ok"], report["errors"])
-        self.assertEqual(report["message_count"], 2)
-
-    def test_html_comment_inside_message_still_blocks(self):
-        text = UPDATE_TEXT.replace("First message body.", "First <!-- trim me --> body.")
-        report = bu.validate_draft(review.parse_draft(text)["messages"])
-        self.assertFalse(report["ok"])
-        self.assertTrue(any("placeholder" in error for error in report["errors"]), report["errors"])
-
-    def test_markerless_body_is_unchanged(self):
-        self.assertEqual(review.extract_messages_block("no markers here"), "no markers here")
-        # An unpaired marker leaves the text untouched, so a plain draft never breaks.
-        self.assertEqual(
-            review.extract_messages_block("a\n<!-- messages:start -->\nb"),
-            "a\n<!-- messages:start -->\nb",
+    def test_cli_media_only_lists_media_posts(self):
+        hive = FakeHive(
+            members=[{"member_id": 42, "username": "was", "server_nick": "WAS",
+                      "include_in_updates": True, "allow_content_sharing": True}],
+            messages=[CREATOR_ROW,
+                      message(333, author_id=42, content="just words",
+                              created_at="2026-12-19T10:00:00+00:00")],
+            channels={111: "top_gens"},
         )
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, out, err = run_cli(["creator-posts", "WAS", "--media-only", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["posts"][0]["message_id"], 222)
 
+    def test_cli_ambiguous_query_refuses(self):
+        hive = FakeHive(members=[
+            {"member_id": 42, "username": "kent_one", "server_nick": "kent_one",
+             "include_in_updates": True, "allow_content_sharing": True},
+            {"member_id": 43, "username": "kent_two", "server_nick": "kent_two",
+             "include_in_updates": True, "allow_content_sharing": True},
+        ])
+        with mock.patch.object(bu, "hive_from_env", return_value=hive):
+            code, _, err = run_cli(["creator-posts", "kent"])
+        self.assertEqual(code, 1)
+        self.assertIn("ambiguous", err)
 
-class UpdateRecordCliTests(unittest.TestCase):
-    def run_cli(self, argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = bu.main(argv)
-        return code, out.getvalue(), err.getvalue()
-
-    def test_validate_accepts_update_file_directly(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "2026-12-27.md"
-            path.write_text(UPDATE_TEXT, encoding="utf-8")
-            code, out, err = self.run_cli(["validate", str(path)])
-            self.assertEqual(code, 0, err)
-            self.assertIn("messages: 2", out)
-
-    def test_validate_run_dir_with_explicit_draft(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp) / "2026-12-27"
-            run.mkdir()
-            draft = Path(tmp) / "rec.md"
-            draft.write_text(UPDATE_TEXT, encoding="utf-8")
-            code, out, err = self.run_cli(["validate", str(run), "--draft", str(draft)])
-            self.assertEqual(code, 0, err)
-            self.assertIn("messages: 2", out)
-
-    def test_render_run_dir_with_update_draft(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp) / "2026-12-27"
-            run.mkdir()
-            (run / "items.json").write_text("{}", encoding="utf-8")
-            draft = Path(tmp) / "2026-12-27.md"
-            draft.write_text(UPDATE_TEXT, encoding="utf-8")
-            code, out, err = self.run_cli(["render", str(run), "--draft", str(draft)])
-            self.assertEqual(code, 0, err)
-            self.assertIn("review.html", out)
-            html = (run / "review.html").read_text(encoding="utf-8")
-            self.assertIn("Message 1 of 2", html)
-            self.assertIn("First message body.", html)
-
-    def test_resolve_draft_prefers_draft_md_then_updates_fallback(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            run = root / ".local" / "2026-12-27"
-            run.mkdir(parents=True)
-            updates = root / "updates"
-            updates.mkdir()
-            (updates / "2026-12-27.md").write_text("x\n", encoding="utf-8")
-            cwd = os.getcwd()
-            os.chdir(root)
-            try:
-                self.assertEqual(
-                    bu.resolve_draft_path(run), Path("updates") / "2026-12-27.md"
-                )
-                (run / "draft.md").write_text("y\n", encoding="utf-8")
-                self.assertEqual(bu.resolve_draft_path(run), run / "draft.md")
-                direct = updates / "2026-12-27.md"
-                self.assertEqual(bu.resolve_draft_path(direct), direct)
-            finally:
-                os.chdir(cwd)
+    def test_cli_unknown_query_refuses(self):
+        with mock.patch.object(bu, "hive_from_env", return_value=FakeHive()):
+            code, _, err = run_cli(["creator-posts", "nobody"])
+        self.assertEqual(code, 1)
+        self.assertIn("no member matched", err)
 
 
 # --------------------------------------------------------------------------- #
@@ -971,6 +2017,44 @@ class BotTokenTests(unittest.TestCase):
     def test_missing_token_returns_none(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(bu.resolve_bot_token())
+
+
+# --------------------------------------------------------------------------- #
+# source hygiene
+# --------------------------------------------------------------------------- #
+
+
+class SourceHygieneTests(unittest.TestCase):
+    def sources(self) -> str:
+        return "\n".join(
+            (SCRIPTS / name).read_text(encoding="utf-8")
+            for name in ("bndc_update.py", "review.py")
+        )
+
+    def test_no_embedded_secrets_or_personal_paths(self):
+        source = self.sources()
+        self.assertNotIn("sb_publishable_", source)
+        self.assertNotIn("supabase.co", source)
+        self.assertNotIn("/Users/peteromalley", source)
+
+    def test_no_bot_repo_checkout_required(self):
+        source = self.sources()
+        self.assertNotIn("discord_tools", source)
+        self.assertNotIn("BNDC_BOT_REPO", source)
+        self.assertNotIn("BOT_REPO_FALLBACK", source)
+
+    def test_deadweight_constants_removed(self):
+        source = self.sources()
+        self.assertNotIn("CHANNEL_TOP_GENS", source)
+        self.assertNotIn("CHANNEL_MICROGRANTS", source)
+
+    def test_help_lists_every_subcommand(self):
+        text = bu.build_parser().format_help()
+        for command in (
+            "collect", "check-members", "close-last", "diff-last", "stage", "refresh",
+            "fetch-x", "creator-posts", "render", "validate",
+        ):
+            self.assertIn(command, text)
 
 
 if __name__ == "__main__":

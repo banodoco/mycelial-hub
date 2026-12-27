@@ -20,10 +20,27 @@ Guild: `1076117621407223829`. Every ID below is a real, public Discord snowflake
 - `#top_gens` — `1385774922118336513`
 - `#microgrants` — `1479173703441846404`
 
-A post is a **chain** of consecutive messages by pom, each starting a fresh `@everyone` greeting, separated
-from the previous post by days. A draft is the ordered list of those messages; the run folder is
-`.local/<YYYY-MM-DD>/` and its `draft.md` is an optional YAML frontmatter block followed by the messages
+A post is a **chain** of consecutive messages by pom, separated from the previous post by days. **Only the
+first message greets `@everyone`**; every later message threads straight on. A draft is the ordered list of
+those messages in `updates/<YYYY-MM-DD>.md` — an optional YAML frontmatter block followed by the messages,
 separated by a stand-alone `---` line.
+
+## Public Git and paste-ready rule
+
+`updates/<YYYY-MM-DD>.md` is the **sole** draft *and* archive record for a post, and the only committed place
+that carries paste-ready Discord text:
+
+- While `Status: draft` it holds the **exact text Peter will paste** — real `<@USER_ID>` mentions and live
+  media URLs.
+- When the post goes out, `close-last` rewrites the file with the **actual posted text**, records the posted
+  permalinks in `## Sources`, and neutralizes the expiring signed CDN URLs.
+
+Everything else in this public repository leans the other way:
+
+- [`voice/exemplars/`](../voice/exemplars) is **always neutralized** — member mentions become role
+  placeholders (`<@CREATOR_X>`) and CDN links become a durable message permalink plus `[media: <filename>]`.
+- `.local/<YYYY-MM-DD>/` is **gitignored scratch only** — research, review and media — and never holds a
+  competing `draft.md`.
 
 ## Message limits
 
@@ -48,8 +65,10 @@ itself before writing anyone's name or work into a draft.
 - Someone is includable only when `members.include_in_updates` **and** `members.allow_content_sharing` are
   both true. A missing or false flag means **do not name them**; resolve short names to IDs first with
   `check-members`, and treat anything unresolved as `unverified`.
-- Never commit a raw numeric mention (`<@…>`), a member ID or an expiring CDN URL. Exemplars redact member
-  mentions to role placeholders and replace CDN links with a durable message permalink plus `[media: file]`.
+- Raw numeric mentions, member IDs and expiring CDN URLs belong **only** in the paste-ready
+  `updates/<YYYY-MM-DD>.md` draft (see the [paste-ready rule](#public-git-and-paste-ready-rule)). Everywhere
+  else committed — exemplars, records, docs — redacts mentions to role placeholders and replaces CDN links
+  with a durable message permalink plus `[media: file]`.
 - Refresh media URLs through the bot (or sequential `hivemind media`) and verify them with a
   `Range: bytes=0-0` request before you rely on them.
 

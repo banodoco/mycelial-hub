@@ -11,7 +11,7 @@ are metadata.
 ## Shape
 
 - Open with `Hey @everyone, welcome to this week's update!` and lead with the strongest item.
-- Use natural transitions, not headings: "And this from <@CREATOR_A>…", "And RAMP by <@CREATOR_B> is really
+- Use natural transitions, not headings: "And this from <@USER_ID>…", "And RAMP by <@USER_ID> is really
   impressive.", "And speaking of Ingi, this from his X is just glorious:".
 - One item per message: a one-line reason it matters, then the media URL on its own line.
 - Mix media types freely — video next to image next to a link — and name the model or tool when it is the

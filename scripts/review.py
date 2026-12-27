@@ -4,16 +4,18 @@
 The generator is pure stdlib and side-effect free apart from writing one HTML file.
 It renders up to two sections, each optional:
 
-* **Draft message cards** — one card per Discord message found in ``draft.md``,
-  with an exact character-count badge, a rendered prose preview, inline playable
-  media, and a one-click copy button (plus *copy all*).
-* **Shortlist & candidates** — one card per item in ``items.json``, with filter
-  pills, a channel dropdown, free-text search, a pick toggle and a personal note
-  field.  Picks and notes persist in ``localStorage`` keyed by the run directory
-  and can be exported straight back to the agent as Markdown + JSON.
+* **Draft message cards** — one card per Discord message in the committed
+  ``updates/<YYYY-MM-DD>.md`` record, with a *Post before …* expiry banner, an
+  exact character-count badge, rendered prose (mentions resolved to short names),
+  inline playable media, and a one-click copy button (plus *copy all*).
+* **Shortlist & candidates** — one card per item in ``items.json``, opening on the
+  curated ``Shortlist`` filter, with filter pills, a channel dropdown, free-text
+  search, a pick toggle and a personal note field.  Picks and notes persist in
+  ``localStorage`` keyed by the run directory and can be exported straight back to
+  the agent as Markdown + JSON.
 
-Both files are optional: the page works with only ``items.json`` (Path B
-pre-prep, before drafting) or only ``draft.md`` (Path A, direct input).
+Both inputs are optional: the page works with only ``items.json`` (Path B
+pre-prep, before drafting) or only the ``updates/`` record (Path A).
 
 Usage::
 
@@ -26,22 +28,29 @@ import html as _html
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+UPDATES_DIRNAME = "updates"
 
 # --------------------------------------------------------------------------- #
 # text / media helpers
 # --------------------------------------------------------------------------- #
 
 MEDIA_URL_RE = re.compile(r"^https?://(?:cdn|media)\.discordapp\.(?:com|net)/\S+$")
+DIRECT_MEDIA_HOST_RE = re.compile(r"^https?://(?:cdn|media)\.discordapp\.(?:com|net)/", re.I)
 ANY_URL_RE = re.compile(r"https?://[^\s<>\"']+")
 INLINE_LINK_RE = re.compile(
-    r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)"  # markdown link: [label](url)
-    r"|(https?://[^\s<>\"']+)"  # bare URL
+    r"\[(?P<angle_label>[^\]\n]+)\]\(\s*<(?P<angle_url>https?://[^>\s]+)>\s*\)"  # [label](<url>)
+    r"|\[(?P<plain_label>[^\]\n]+)\]\(\s*(?P<plain_url>https?://[^\s)]+?)\s*\)"  # [label](url)
+    r"|<(?P<auto_url>https?://[^\s<>]+)>"  # <url> — preview-suppressed in Discord
+    r"|(?P<bare_url>https?://[^\s<>\"']+)"  # bare URL
 )
 EX_RE = re.compile(r"[?&]ex=([0-9a-fA-F]+)")
 MENTION_RE = re.compile(r"<@!?(\d+)>")
 CHANNEL_REF_RE = re.compile(r"<#(\d+)>")
+RENDER_TOKEN_RE = re.compile(f"{MENTION_RE.pattern}|{CHANNEL_REF_RE.pattern}")
 TRAILING_JUNK = ".,;:!?)\"'"
 
 VIDEO_EXTS = {"mp4", "mov", "webm", "m4v", "mkv", "avi"}
@@ -83,6 +92,11 @@ def is_media_url(url: str) -> bool:
     return media_kind(url) != "link"
 
 
+def is_direct_media_url(url: str) -> bool:
+    """True for a directly fetchable media file *or* any Discord CDN attachment."""
+    return is_media_url(url) or bool(DIRECT_MEDIA_HOST_RE.match(trim_url(url)))
+
+
 def detect_media(content: str | None) -> list[dict]:
     """Every Discord CDN media URL in ``content``, in order, de-duplicated."""
     if not content:
@@ -115,6 +129,58 @@ def ex_to_iso(ex_hex: str | int | None) -> str | None:
 def url_expiry(url: str) -> str | None:
     match = EX_RE.search(url or "")
     return ex_to_iso(match.group(1)) if match else None
+
+
+def parse_utc(text: str | None) -> datetime | None:
+    """Parse an ISO-8601 stamp into an aware UTC datetime, or ``None``."""
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=moment.tzinfo or timezone.utc).astimezone(timezone.utc)
+
+
+def earliest_media_expiry(messages: list[str] | None) -> datetime | None:
+    """The earliest ``ex=`` expiry across every media URL in ``messages``."""
+    moments = [
+        moment
+        for message in messages or []
+        for raw in ANY_URL_RE.findall(message or "")
+        if (moment := parse_utc(url_expiry(trim_url(raw))))
+    ]
+    return min(moments) if moments else None
+
+
+def humanize(delta: timedelta) -> str:
+    """``1h 20m`` / ``45m`` — a compact remaining-time label."""
+    minutes = max(int(delta.total_seconds() // 60), 0)
+    hours, minutes = divmod(minutes, 60)
+    if hours and minutes:
+        return f"{hours}h {minutes}m"
+    if hours:
+        return f"{hours}h"
+    return f"{minutes}m"
+
+
+def expiry_banner(messages: list[str] | None, now: datetime | None = None) -> str:
+    """A "Post before …" banner for the earliest ``ex=`` across the draft."""
+    moment = earliest_media_expiry(messages)
+    if moment is None:
+        return ""
+    now = now or datetime.now(timezone.utc)
+    stamp = moment.strftime("%Y-%m-%d %H:%M UTC")
+    left = moment - now
+    if left.total_seconds() <= 0:
+        css, note = "expired", f"media expired {stamp} — refresh before posting"
+    elif left <= timedelta(hours=2):
+        css, note = "warn", f"media expires in {humanize(left)} — refresh before posting"
+    else:
+        css, note = "info", f"media expires {stamp}"
+    return (
+        f'<div class="banner {css}"><b>Post before {stamp}</b> — {esc(note)}</div>'
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -196,39 +262,64 @@ def parse_draft(text: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-def _md_plain(text: str) -> str:
-    out = esc(text)
+def render_mention(user_id: str, mentions: dict | None) -> str:
+    """``<@id>`` as ``@ShortName`` when the id is known, else the raw mention."""
+    name = (mentions or {}).get(str(user_id))
+    if name:
+        return (
+            f'<span class="mention" title="user id {esc(user_id)}">@{esc(name)}</span>'
+        )
+    return f'<span class="mention">&lt;@{esc(user_id)}&gt;</span>'
+
+
+def _md_plain(text: str, mentions: dict | None = None) -> str:
+    """Escape ``text`` for HTML, rendering mentions as short names.
+
+    Mentions are resolved *before* escaping (so ``<@123>`` becomes ``@ShortName``
+    rather than a literal token) and re-inserted afterwards, which keeps bold and
+    code spans that wrap a mention intact.
+    """
+    tokens: list[str] = []
+
+    def hold(match: re.Match) -> str:
+        user_id, channel_id = match.group(1), match.group(2)
+        if user_id:
+            tokens.append(render_mention(user_id, mentions))
+        else:
+            tokens.append(f'<span class="channel">#{esc(channel_id)}</span>')
+        return f"\x00{len(tokens) - 1}\x00"
+
+    out = esc(RENDER_TOKEN_RE.sub(hold, text or ""))
     out = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", out, flags=re.S)
     out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
-    out = MENTION_RE.sub(
-        lambda m: f'<span class="mention" title="user id {m.group(1)}">@user</span>', out
-    )
-    out = CHANNEL_REF_RE.sub(lambda m: f'<span class="channel">#{m.group(1)}</span>', out)
-    return out
+    return re.sub(r"\x00(\d+)\x00", lambda m: tokens[int(m.group(1))], out)
 
 
-def render_inline(text: str) -> str:
-    """Escape ``text``, render markdown links and linkify bare URLs."""
+def render_inline(text: str, mentions: dict | None = None) -> str:
+    """Escape ``text``, render mentions, markdown links and bare URLs."""
     parts: list[str] = []
     pos = 0
     for match in INLINE_LINK_RE.finditer(text):
-        parts.append(_md_plain(text[pos:match.start()]))
-        label, md_url, bare_url = match.group(1), match.group(2), match.group(3)
-        if label is not None:
-            parts.append(
-                f'<a href="{esc(trim_url(md_url))}" target="_blank" rel="noopener">'
-                f"{_md_plain(label)}</a>"
-            )
-        else:
-            url = trim_url(bare_url)
+        parts.append(_md_plain(text[pos:match.start()], mentions))
+        label = match.group("angle_label") or match.group("plain_label")
+        raw_url = (
+            match.group("angle_url")
+            or match.group("plain_url")
+            or match.group("auto_url")
+            or match.group("bare_url")
+        )
+        url = trim_url(raw_url)
+        if label is None:
             display = re.sub(r"^https?://", "", url)
             if len(display) > 76:
                 display = display[:73] + "…"
-            parts.append(
-                f'<a href="{esc(url)}" target="_blank" rel="noopener">{esc(display)}</a>'
-            )
-        pos = match.end()
-    parts.append(_md_plain(text[pos:]))
+            inner = esc(display)
+        else:
+            inner = _md_plain(label, mentions)
+        parts.append(f'<a href="{esc(url)}" target="_blank" rel="noopener">{inner}</a>')
+        # Trailing punctuation trimmed off a bare URL stays in the prose, not the link.
+        pos = match.end() - (len(raw_url) - len(url))
+    parts.append(_md_plain(text[pos:], mentions))
     return "".join(parts)
 
 
@@ -272,8 +363,8 @@ def standalone_media_urls(text: str | None) -> set[str]:
     }
 
 
-def render_text(text: str | None) -> str:
-    """Render message prose: paragraphs, inline links and inline media."""
+def render_text(text: str | None, mentions: dict | None = None) -> str:
+    """Render message prose: paragraphs, resolved mentions, links and inline media."""
     if not text:
         return ""
     blocks: list[str] = []
@@ -284,7 +375,7 @@ def render_text(text: str | None) -> str:
         if is_standalone_media(line):
             blocks.append(media_embed(trim_url(line.strip())))
             continue
-        blocks.append(f"<p>{render_inline(line)}</p>")
+        blocks.append(f"<p>{render_inline(line, mentions)}</p>")
     return "\n".join(blocks)
 
 
@@ -302,6 +393,50 @@ def char_badge(count: int, nitro: bool = False) -> str:
 # --------------------------------------------------------------------------- #
 
 
+def draft_candidates(run_dir) -> list[Path]:
+    """Where the committed ``updates/<date>.md`` record for a run folder may live."""
+    run = Path(run_dir)
+    filename = f"{run.name}.md"
+    raw = [
+        run.parent.parent / UPDATES_DIRNAME / filename,
+        Path(UPDATES_DIRNAME) / filename,
+        _REPO_ROOT / UPDATES_DIRNAME / filename,
+    ]
+    candidates: list[Path] = []
+    for path in raw:
+        if path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
+def default_draft_path(run_dir) -> Path | None:
+    """The ``updates/<date>.md`` record for a run folder, or ``None``.
+
+    ``.local/<date>/draft.md`` is deliberately not a draft source: the committed
+    ``updates/<date>.md`` record is the single source of truth.
+    """
+    for candidate in draft_candidates(run_dir):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_mentions(items: dict | None) -> dict:
+    """``{user id: short name}`` from ``items.json`` — its map plus every author."""
+    mentions: dict[str, str] = {}
+    if not items:
+        return mentions
+    for key, value in (items.get("mentions") or {}).items():
+        if value:
+            mentions[str(key)] = str(value)
+    for item in items.get("items") or []:
+        author_id = item.get("author_id")
+        name = item.get("short_name") or item.get("author_name")
+        if author_id is not None and name:
+            mentions.setdefault(str(author_id), str(name))
+    return mentions
+
+
 def load_items(run_dir: Path) -> dict | None:
     path = run_dir / "items.json"
     if not path.is_file():
@@ -313,8 +448,8 @@ def load_items(run_dir: Path) -> dict | None:
 
 
 def load_draft(run_dir: Path, draft_path=None) -> dict | None:
-    path = Path(draft_path) if draft_path else run_dir / "draft.md"
-    if not path.is_file():
+    path = Path(draft_path) if draft_path else default_draft_path(run_dir)
+    if path is None or not path.is_file():
         return None
     try:
         return parse_draft(path.read_text(encoding="utf-8"))
@@ -338,7 +473,9 @@ STATUS_LABEL = {
 }
 
 
-def draft_cards_html(messages: list[str], nitro: bool = False) -> str:
+def draft_cards_html(
+    messages: list[str], nitro: bool = False, mentions: dict | None = None
+) -> str:
     cards: list[str] = []
     total = len(messages)
     for index, message in enumerate(messages, 1):
@@ -354,13 +491,13 @@ def draft_cards_html(messages: list[str], nitro: bool = False) -> str:
       <button class="btn copy" type="button" data-copy="{index}">Copy message {index}</button>
     </div>
   </header>
-  <div class="prose" id="prose-{index}">{render_text(message)}</div>
+  <div class="prose" id="prose-{index}">{render_text(message, mentions)}</div>
 </article>"""
         )
     return "\n".join(cards)
 
 
-def item_cards_html(items: list[dict]) -> str:
+def item_cards_html(items: list[dict], mentions: dict | None = None) -> str:
     cards: list[str] = []
     for item in items:
         mid = item.get("message_id") or item.get("id")
@@ -370,6 +507,7 @@ def item_cards_html(items: list[dict]) -> str:
         content = item.get("content") or ""
         author = item.get("short_name") or item.get("author_name") or "unknown"
         channel = item.get("channel_name") or item.get("channel_id") or "?"
+        reason = item.get("shortlist_reason") or ""
         # Media on its own line already renders inline; everything else (attachments,
         # links buried in a sentence) gets a player at the foot of the card.
         inline = standalone_media_urls(content)
@@ -381,7 +519,7 @@ def item_cards_html(items: list[dict]) -> str:
         permalink = item.get("permalink") or ""
         cards.append(
             f"""<article class="card item" data-id="{esc(mid)}" data-status="{esc(status)}"
-  data-channel="{esc(channel)}" data-sources="{esc(sources)}"
+  data-channel="{esc(channel)}" data-sources="{esc(sources)}" data-shortlist="{"1" if item.get("shortlist") else "0"}"
   data-search="{esc((str(author) + ' ' + str(channel) + ' ' + str(item.get('content') or '')).lower())}">
   <header class="card-head">
     <div class="card-title">
@@ -394,13 +532,14 @@ def item_cards_html(items: list[dict]) -> str:
       <button class="btn pick" type="button" data-pick="{esc(mid)}">Pick</button>
     </div>
   </header>
-  <div class="prose">{render_text(content)}</div>
+  <div class="prose">{render_text(content, mentions)}</div>
   {media_html}
   <footer class="card-foot">
     <a href="{esc(permalink)}" target="_blank" rel="noopener">open in Discord</a>
     <span class="chip">id {esc(mid)}</span>
     <span class="chip">reactions {esc(item.get("reaction_count", 0))}</span>
     <span class="chip">{esc(sources)}</span>
+    {f'<span class="chip star">★ {esc(reason)}</span>' if reason else ''}
   </footer>
   <textarea class="note" rows="2" placeholder="personal note for {esc(author)}…" data-note="{esc(mid)}"></textarea>
 </article>"""
@@ -498,6 +637,13 @@ textarea.note{width:100%;margin-top:10px;font:13px/1.5 var(--sans);color:var(--t
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .count-pill{font-size:12.5px;color:var(--muted)}
 .count-pill b{color:var(--accent);font-weight:600}
+.banner{border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:13.5px;
+  border:1px solid var(--line)}
+.banner b{color:var(--text)}
+.banner.info{background:rgba(125,211,252,.08);border-color:rgba(125,211,252,.35)}
+.banner.warn{background:rgba(251,191,36,.1);border-color:rgba(251,191,36,.45)}
+.banner.expired{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.55)}
+.chip.star{color:var(--amber)}
 </style>
 </head>
 <body>
@@ -576,6 +722,7 @@ function applyFilters() {
   document.querySelectorAll(".card.item").forEach((card) => {
     const okPill = active.length === 0 || active.every((f) => {
       if (f === "picked") return store.pick(card.dataset.id);
+      if (f === "shortlist") return card.dataset.shortlist === "1";
       if (f === "highlights") return card.dataset.sources.includes("highlights");
       return card.dataset.sources.includes(f);
     });
@@ -618,9 +765,21 @@ function boot() {
     copyText(all.join("\\n\\n---\\n\\n"), "Copied all " + total + " messages");
     markCopied(copyAll, "✓ copied all");
   });
-  document.querySelectorAll(".pill").forEach((pill) => {
+  const pills = Array.from(document.querySelectorAll(".pill"));
+  const allPill = pills.find((pill) => pill.dataset.filter === "all");
+  const setPill = (pill, on) => { if (pill) pill.setAttribute("aria-pressed", on ? "true" : "false"); };
+  pills.forEach((pill) => {
     pill.addEventListener("click", () => {
-      pill.setAttribute("aria-pressed", pill.getAttribute("aria-pressed") === "true" ? "false" : "true");
+      if (pill.dataset.filter === "all") {
+        // "All" is exclusive: it clears every other filter.
+        pills.forEach((other) => setPill(other, other === pill));
+      } else {
+        setPill(pill, pill.getAttribute("aria-pressed") !== "true");
+        setPill(allPill, false);
+        const stillActive = pills.some((other) =>
+          other.dataset.filter !== "all" && other.getAttribute("aria-pressed") === "true");
+        if (!stillActive) setPill(allPill, true);
+      }
       applyFilters();
     });
   });
@@ -668,6 +827,7 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
     nitro = False
     if draft and draft.get("frontmatter"):
         nitro = str(draft["frontmatter"].get("nitro", "")).lower() in {"1", "true", "yes"}
+    mentions = build_mentions(items)
     sections: list[str] = []
     bar_actions: list[str] = []
     subtitle: list[str] = [f"run dir <code>{esc(run_dir)}</code>"]
@@ -675,38 +835,40 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
     if draft and draft["messages"]:
         count = len(draft["messages"])
         subtitle.append(f"{count} draft message{'' if count == 1 else 's'}")
-        bar_actions += [
-            '<span class="count-pill" id="picked-count"></span>',
-            '<button class="btn" type="button" id="copy-all">Copy all</button>',
-        ]
+        bar_actions.append('<button class="btn" type="button" id="copy-all">Copy all</button>')
         sections.append(
             '<section id="draft"><div class="sec-head"><h2>Draft message cards</h2>'
             f'<span class="meta">{count} message{"s" if count != 1 else ""} · '
             f'{"4000" if nitro else "2000"} char limit</span></div>'
-            + draft_cards_html(draft["messages"], nitro=nitro)
+            + expiry_banner(draft["messages"])
+            + draft_cards_html(draft["messages"], nitro=nitro, mentions=mentions)
             + "</section>"
         )
 
     if items and items.get("items"):
         entries = items["items"]
         channels = sorted({str(i.get("channel_name") or i.get("channel_id")) for i in entries})
-        subtitle.append(f"{len(entries)} shortlist items")
-        bar_actions += [
+        curated = sum(1 for entry in entries if entry.get("shortlist"))
+        subtitle.append(f"{len(entries)} items · {curated} shortlisted")
+        bar_actions = [
             '<span class="count-pill" id="picked-count"></span>',
             '<button class="btn" type="button" id="export-picks">Export picks</button>',
             '<button class="btn" type="button" id="reset-picks">Reset</button>',
-        ]
+        ] + bar_actions
         pills = [
             ("all", "All"),
+            ("shortlist", f"Shortlist ({curated})"),
             ("pom_reacted", "Pom reacted"),
             ("live_updates", "Live updates"),
             ("daily_summaries", "Daily summaries"),
             ("highlights", "Highlights"),
             ("picked", "Picked"),
         ]
+        # A curated shortlist is the point of the page: open on it, not on 870 rows.
+        default = "shortlist" if curated else "all"
         pill_html = "".join(
             f'<button class="pill" type="button" data-filter="{key}" '
-            f'aria-pressed="{"true" if key == "all" else "false"}">{label}</button>'
+            f'aria-pressed="{"true" if key == default else "false"}">{label}</button>'
             for key, label in pills
         )
         options = "".join(
@@ -718,7 +880,7 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
             '<div class="controls"><div class="pills">' + pill_html + "</div>"
             '<input type="search" id="q" placeholder="search text, author, channel…">'
             f'<select id="channel"><option value="">all channels</option>{options}</select>'
-            "</div>" + item_cards_html(entries) + "</section>"
+            "</div>" + item_cards_html(entries, mentions=mentions) + "</section>"
         )
 
     if not sections:
@@ -750,8 +912,8 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
 def render_review(run_dir, out_path=None, draft_path=None) -> Path:
     """Render ``review.html`` for ``run_dir``; returns the written path.
 
-    ``draft_path`` overrides the ``<run_dir>/draft.md`` default, so a run folder
-    can render the committed ``updates/YYYY-MM-DD.md`` record as its draft.
+    The draft comes from the committed ``updates/<run folder name>.md`` record
+    (see :func:`default_draft_path`); ``draft_path`` overrides that lookup.
     """
     run_path = Path(run_dir)
     items = load_items(run_path)

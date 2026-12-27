@@ -14,7 +14,9 @@ the first `##` heading, are metadata.
   POM's periodic rant!", "Today's a very lazy update because I'm tired.").
 - Number the sections (`**1) …**`, `**2) …**`) or let them flow; each message carries one idea.
 - Back a claim with a real, credited example — a creator's clip on its own line, a link, or a short quote.
-- Quote first mentions as `<@CREATOR_X>` in a draft, then use the person's natural short name on repeats.
+- Tag first mentions with the creator's real mention (`<@USER_ID>`) in the paste-ready draft, then use the
+  person's natural short name on repeats. Committed exemplars redact mentions to `<@CREATOR_X>` — see the
+  [#updates rule](../channels/bndc-updates.md#public-git-and-paste-ready-rule).
 - Close with a plain sign-off ("That's all for this week!", "Today's rants done!") and a genuine thanks.
 
 ## Voice

@@ -8,23 +8,22 @@ file here as world-readable: no secrets, no `.env`, no personal data.
 
 ## What lives here
 
-The workspace is a two-primitive Otto spine plus the material a run needs:
+The workspace is a three-record Otto spine plus the material a run needs:
 
 - [`channels/`](channels/bndc-updates.md) — one `channel` record per Discord destination: its IDs, audience,
   character limits, sequence convention and privacy rules. Today: [#updates](channels/bndc-updates.md).
 - [`formats/`](formats/prose.md) — one `format` record per reusable shape of update, pointing at the channels
   it is written for. Today: [prose](formats/prose.md) and [showcase](formats/showcase.md).
+- [`updates/`](updates/README.md) — one `update` record per post: the canonical draft *and* its archive,
+  `updates/YYYY-MM-DD.md`.
 - [`agent/`](agent/start.md) — the agent front door and the
   [draft-a-weekly-update](agent/workstreams/bndc-weekly-update.md) workstream that spells out the two entry
   paths and the drafting core.
 - [`voice/`](voice/pom-voice.md) — Peter's actual voice, plus verbatim [exemplars](voice/exemplars) of real
   posted chains to calibrate against.
-- [`updates/`](updates/README.md) — the committed archive of every vetted draft and posted update, one file
-  per post: `updates/YYYY-MM-DD.md`.
-- `scripts/` — the `bndc_update.py` toolkit (`collect`, `check-members`, `diff-last`, `fetch-x`,
-  `creator-posts`, `stage`, `refresh`, `render`, `validate`) and its tests. The canonical draft is the
-  committed `updates/<YYYY-MM-DD>.md`; ephemeral research, review and media scratch stay in the gitignored
-  `.local/<YYYY-MM-DD>/`.
+- `scripts/` — the `bndc_update.py` toolkit (`close-last`, `collect`, `check-members`, `diff-last`, `fetch-x`,
+  `creator-posts`, `stage`, `refresh`, `render`, `validate`) and its tests. Raw research, review and media
+  scratch stay in the gitignored `.local/<YYYY-MM-DD>/`.
 
 ## Quickstart
 
@@ -44,9 +43,13 @@ otto check
 Then, from the workspace root:
 
 ```sh
+# Step 0: pull what Peter actually posted into updates/<prev-date>.md, then diff it.
+python3 scripts/bndc_update.py close-last
+
 # Pre-prep shortlist (Path B): Peter's reactions + a Hivemind sweep of
 # #live_updates, #daily_summaries, top-reacted posts and channel highlights.
-python3 scripts/bndc_update.py collect --days 7
+# With no --since it opens at the end of the latest posted #updates chain.
+python3 scripts/bndc_update.py collect
 
 # Verify names and privacy before you write anyone's name down.
 python3 scripts/bndc_update.py check-members <id-or-name> --json
@@ -66,21 +69,24 @@ python3 scripts/review.py .local/<YYYY-MM-DD>
 #   or: python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md
 
 # Stage a new visual to the public staging channel, then refresh + validate.
-# Staging needs a Discord bot token (one-time setup; never committed):
+# Staging talks straight to Discord's REST v10 API with the standard library — no bot
+# checkout. It needs a bot token (one-time setup; never committed):
 #   export DISCORD_BOT_TOKEN='<bot token>'
 #   or export BNDC_BOT_TOKEN_CMD='op read op://mycelial/bndc-bot/token'
 python3 scripts/bndc_update.py stage <file> --caption "..."
 python3 scripts/bndc_update.py refresh <msg_id>
-python3 scripts/bndc_update.py validate updates/<YYYY-MM-DD>.md --check-urls --check-privacy
+python3 scripts/bndc_update.py validate updates/<YYYY-MM-DD>.md   # privacy + URL checks run by default
 ```
 
-The canonical draft is `updates/<YYYY-MM-DD>.md`, which you `validate` and commit; `validate` and `render`
-also accept a run folder like `.local/<YYYY-MM-DD>` (using its `draft.md`, or `updates/<folder>.md`).
+The canonical draft and archive is `updates/<YYYY-MM-DD>.md` — read the
+[paste-ready rule](channels/bndc-updates.md#public-git-and-paste-ready-rule) before writing one. You
+`validate` and commit it; `validate` and `render` also accept a run folder like `.local/<YYYY-MM-DD>` and
+resolve it to `updates/<folder>.md`.
 
-Optional environment variables (never committed): `DISCORD_BOT_TOKEN` (the bot token used by `stage`) or
-`BNDC_BOT_TOKEN_CMD` (a command whose stdout is that token), `BNDC_BOT_REPO` (path to the bot checkout used by
-`stage`), `BNDC_STAGING_CHANNEL_ID` (defaults to the public staging channel `#sub_test_1`), and
-`BNDC_IMAGE_GEN_SCRIPT` (an optional image-generation helper).
+Optional environment variables (never committed): `DISCORD_BOT_TOKEN` (the bot token used by `stage`,
+`refresh` and `fetch-x --stage`) or `BNDC_BOT_TOKEN_CMD` (a command whose stdout is that token — e.g.
+`railway variables --json | jq -r .DISCORD_BOT_TOKEN`), and `BNDC_STAGING_CHANNEL_ID` (defaults to the public
+staging channel `#sub_test_1`).
 
 ## Governance
 
