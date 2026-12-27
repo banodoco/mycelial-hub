@@ -35,6 +35,10 @@ from pathlib import Path
 
 MEDIA_URL_RE = re.compile(r"^https?://(?:cdn|media)\.discordapp\.(?:com|net)/\S+$")
 ANY_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+INLINE_LINK_RE = re.compile(
+    r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)"  # markdown link: [label](url)
+    r"|(https?://[^\s<>\"']+)"  # bare URL
+)
 EX_RE = re.compile(r"[?&]ex=([0-9a-fA-F]+)")
 MENTION_RE = re.compile(r"<@!?(\d+)>")
 CHANNEL_REF_RE = re.compile(r"<#(\d+)>")
@@ -184,18 +188,25 @@ def _md_plain(text: str) -> str:
 
 
 def render_inline(text: str) -> str:
-    """Escape ``text`` and linkify bare URLs, preserving markdown emphasis."""
+    """Escape ``text``, render markdown links and linkify bare URLs."""
     parts: list[str] = []
     pos = 0
-    for match in ANY_URL_RE.finditer(text):
+    for match in INLINE_LINK_RE.finditer(text):
         parts.append(_md_plain(text[pos:match.start()]))
-        url = trim_url(match.group(0))
-        display = re.sub(r"^https?://", "", url)
-        if len(display) > 76:
-            display = display[:73] + "…"
-        parts.append(
-            f'<a href="{esc(url)}" target="_blank" rel="noopener">{esc(display)}</a>'
-        )
+        label, md_url, bare_url = match.group(1), match.group(2), match.group(3)
+        if label is not None:
+            parts.append(
+                f'<a href="{esc(trim_url(md_url))}" target="_blank" rel="noopener">'
+                f"{_md_plain(label)}</a>"
+            )
+        else:
+            url = trim_url(bare_url)
+            display = re.sub(r"^https?://", "", url)
+            if len(display) > 76:
+                display = display[:73] + "…"
+            parts.append(
+                f'<a href="{esc(url)}" target="_blank" rel="noopener">{esc(display)}</a>'
+            )
         pos = match.end()
     parts.append(_md_plain(text[pos:]))
     return "".join(parts)
