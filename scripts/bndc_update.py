@@ -670,11 +670,16 @@ def cmd_collect(args) -> int:
             token = resolve_bot_token()
         except SystemExit as exc:  # a broken BNDC_BOT_TOKEN_CMD must not sink a collect
             warnings.append(f"media refresh: no bot token ({exc})")
-        report = refresh_shortlist_items(items, token=token)
+        # With a bot token the Discord REST route is cheap and unlimited, so renew
+        # the hidden review tabs (Highlights, Pom Reacted) too — no dead clips there.
+        # Without one, stay on the paced hivemind fallback and its shortlist cap.
+        refresh_sources = {"pom_reacted", "highlights"} if token else set()
+        report = refresh_shortlist_items(items, token=token, sources=refresh_sources)
         if report["updated_urls"]:
+            scope = "shortlist + highlights + pom_reacted" if token else "shortlisted"
             print(
                 f"media refresh: {report['updated_urls']} url(s) renewed on "
-                f"{report['refreshed_messages']} shortlisted message(s)"
+                f"{report['refreshed_messages']} {scope} message(s)"
             )
         for entry in report["errors"]:
             warnings.append(f"media refresh: {entry['message_id']}: {entry['error']}")

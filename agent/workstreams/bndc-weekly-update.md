@@ -78,7 +78,8 @@ default when he has already decided what the post is about.
 2. Draft the messages between `<!-- messages:start -->` and `<!-- messages:end -->` in
    `updates/<YYYY-MM-DD>.md` in his voice, one idea per message, separated by `---`.
 3. Render `review.html` early so he can read it while you keep working:
-   `python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md`.
+   `python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md`, then
+   `open .local/<YYYY-MM-DD>/review.html` so the playable, editable page is in front of him immediately.
 4. Produce or fetch the visuals and stage the new ones to the public staging channel `#sub_test_1`:
    `python3 scripts/bndc_update.py stage <file> --caption "..."`. Staging talks straight to Discord's REST
    v10 API with the standard library — no bot checkout — and needs a bot token: set `DISCORD_BOT_TOKEN`, or
@@ -96,6 +97,9 @@ default when he has already decided what the post is about.
    python3 scripts/bndc_update.py validate updates/<YYYY-MM-DD>.md
    ```
 
+   Re-render after any change and `open .local/<YYYY-MM-DD>/review.html` at handoff so he opens the final
+   playable, editable page directly.
+
 **Path B — Pre-Prep Shortlist (Agent-led → Pom builds on top).** Use this when Peter has not decided yet.
 The agent leads first, then Peter builds.
 
@@ -104,7 +108,8 @@ The agent leads first, then Peter builds.
    "since last time". It excludes `#introductions` and `#nsfw` unless you pass `--include-noisy`, and curates
    a **top 12–20 shortlist** — each item with a one-line `reason` — into `items.json` alongside the full feed.
 2. Open the playable shortlist page for him: `python3 scripts/bndc_update.py render .local/<YYYY-MM-DD>`
-   (self-contained, playable media, opening on the `Shortlist` tab).
+   (self-contained, playable media, opening on the `Shortlist` tab), then
+   `open .local/<YYYY-MM-DD>/review.html`.
 3. Peter browses the shortlist and dictates his picks and commentary on top of it.
 4. Those picks flow into the **exact same** drafting core as Path A — steps 2 to 5 above: draft
    `updates/<YYYY-MM-DD>.md`, render early, produce/stage visuals, `refresh` + `validate`, and Copy 1…N.
@@ -122,6 +127,15 @@ Either way, the drafting core is identical: draft → render early → stage vis
   permalink plus `[media: <filename>]`.
 - Match the voice in the exemplars exactly; never corporate-smooth it.
 
+### The review page (`review.html`)
+
+`review.html` runs locally over `file://` — no server, nothing uploaded. `Edit` writes your change to this
+browser's `localStorage` (it never leaves the machine) and `Copy message 1…N` copies your *edited* text
+straight to Discord. Use `Download YYYY-MM-DD.md` if you want to save your edits before posting; if you just
+post, next week's Step 0 (`close-last`) pulls the final posted text back into `updates/<date>.md` for you.
+Expired media shows an amber/red **Expired — run refresh-items** pill beside its caption link, so a dead
+player names its own fix.
+
 ### Visuals, staging and verification
 
 - Stage new visuals only to the public staging channel (`#sub_test_1`, `1320120559425818655`) via
@@ -129,6 +143,10 @@ Either way, the drafting core is identical: draft → render early → stage vis
 - `refresh <msg_id>` the staged messages (paced `hivemind media`, or the Discord API directly when
   `DISCORD_BOT_TOKEN` and `--channel-id` are set), verify each with a `Range: bytes=0-0` request, and record
   the earliest `ex=` you still rely on.
+- Got a run folder whose media has expired? `refresh-items <run_dir>` renews the expired shortlist media in
+  place and re-renders `review.html`; add `--sources highlights pom_reacted` to renew the other review tabs,
+  or `--all` for every item. `collect` already does this on a fresh run when a bot token is available, so the
+  Highlights and Pom Reacted tabs play too.
 - `python3 scripts/bndc_update.py validate updates/<YYYY-MM-DD>.md [--nitro] [--offline]` (or a run folder,
   with `--draft`) before you hand it over. Privacy **and** live-URL checks run by default; `--offline` skips
   the network checks.

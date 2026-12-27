@@ -2714,5 +2714,126 @@ class SourceHygieneTests(unittest.TestCase):
             self.assertIn(command, text)
 
 
+class CollectRefreshScopeTests(unittest.TestCase):
+    """`collect` widens the media refresh to the hidden review tabs when it can."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.run = Path(self._tmp.name) / ".local" / "2026-12-18"
+        self.expired_ex = ex_for(datetime.now(timezone.utc) - timedelta(hours=3))
+        self.fresh_ex = ex_for(datetime.now(timezone.utc) + timedelta(hours=24))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def expired(self, message_id: int) -> str:
+        return cdn_url(message_id, ex=self.expired_ex)
+
+    def hive(self) -> FakeHive:
+        reacted = list(range(2001, 2021))  # 20 pom-reacted -> the whole top-20 shortlist
+        extra = [3001, 3002]  # highlights, ranked below every pom reaction
+        messages = [
+            message(mid, channel_id=10, author_id=901, content=self.expired(mid),
+                    reactions=100 - index, created_at="2026-12-18T10:00:00+00:00")
+            for index, mid in enumerate(reacted + extra)
+        ]
+        log = [
+            {"message_id": mid, "user_id": 1, "emoji": "⭐", "action": "add",
+             "created_at": "2026-12-18T11:00:00+00:00"}
+            for mid in reacted
+        ]
+        active = [
+            {"message_id": mid, "user_id": 1, "emoji": "⭐", "removed_at": None}
+            for mid in reacted
+        ]
+        return FakeHive(messages=messages, reaction_log=log, reactions=active,
+                        channels={10: "top_gens"})
+
+    def run_collect(self, *, token: str | None) -> tuple[dict, list[str]]:
+        fetched: list[str] = []
+
+        def fetch(message_id, channel_id, tok):
+            fetched.append(str(message_id))
+            return [cdn_url(int(message_id), ex=self.fresh_ex)]
+
+        def hivemind(ids):
+            fetched.extend(str(i) for i in ids)
+            return {str(i): [cdn_url(int(i), ex=self.fresh_ex)] for i in ids}
+
+        with mock.patch.object(bu, "hive_from_env", return_value=self.hive()), \
+                mock.patch.object(bu, "resolve_bot_token", return_value=token), \
+                mock.patch.object(bu, "fetch_message_media", side_effect=fetch), \
+                mock.patch.object(bu, "refresh_via_hivemind", side_effect=hivemind):
+            code, out, err = run_cli([
+                "collect", "--run-dir", str(self.run),
+                "--since", "2026-12-18T00:00:00Z", "--until", "2026-12-19T00:00:00Z",
+            ])
+        self.assertEqual(code, 0, err)
+        payload = json.loads((self.run / "items.json").read_text(encoding="utf-8"))
+        items = {str(item["message_id"]): item for item in payload["items"]}
+        return items, fetched
+
+    def test_token_also_renews_the_highlights_and_pom_reacted_tabs(self):
+        items, fetched = self.run_collect(token="tok")
+        # The two highlights fall outside the top-20 shortlist yet are still renewed,
+        # so switching tabs in review.html shows no dead clips.
+        self.assertFalse(items["3001"]["shortlist"])
+        self.assertFalse(items["3002"]["shortlist"])
+        self.assertIn("3001", fetched)
+        self.assertIn("3002", fetched)
+        self.assertEqual(items["3001"]["media"][0]["url"], cdn_url(3001, ex=self.fresh_ex))
+        self.assertEqual(items["3002"]["media"][0]["url"], cdn_url(3002, ex=self.fresh_ex))
+
+    def test_no_token_keeps_the_refresh_on_the_shortlist_cap(self):
+        items, fetched = self.run_collect(token=None)
+        # Off-shortlist highlights stay expired: the paced fallback never bursts past
+        # its per-run cap, and never touches a non-shortlist message.
+        self.assertEqual(items["3001"]["media"][0]["url"], self.expired(3001))
+        self.assertEqual(items["3002"]["media"][0]["url"], self.expired(3002))
+        self.assertNotIn("3001", fetched)
+        self.assertNotIn("3002", fetched)
+        self.assertLessEqual(len(fetched), bu.REFRESH_MAX_HIVEMIND)
+
+
+class MediaExpiredBadgeTests(unittest.TestCase):
+    """Expired CDN media names its own fix instead of rendering a dead black box."""
+
+    def expired_url(self) -> str:
+        return cdn_url(1001, ex=ex_for(datetime.now(timezone.utc) - timedelta(hours=3)))
+
+    def fresh_url(self) -> str:
+        return cdn_url(1001, ex=ex_for(datetime.now(timezone.utc) + timedelta(hours=24)))
+
+    def test_expired_cdn_url_gets_the_run_refresh_items_badge(self):
+        html = review.media_embed(self.expired_url())
+        self.assertIn('<span class="badge expired"', html)
+        self.assertIn("Expired — run refresh-items", html)
+
+    def test_fresh_cdn_url_keeps_the_expiry_caption_without_the_badge(self):
+        html = review.media_embed(self.fresh_url())
+        self.assertNotIn("badge expired", html)
+        self.assertNotIn("run refresh-items", html)
+        self.assertIn('<span class="exp">expires ', html)
+
+    def test_rendered_page_carries_the_badge_and_its_css(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / ".local" / "2026-12-18"
+            run.mkdir(parents=True)
+            url = self.expired_url()
+            items = {
+                "run_dir": str(run),
+                "items": [{
+                    "message_id": 1001, "channel_id": 10, "short_name": "WAS",
+                    "content": url, "media": [{"url": url, "kind": "video"}],
+                    "shortlist": True, "sources": ["highlights"],
+                    "privacy": {"status": "allowed"},
+                }],
+            }
+            (run / "items.json").write_text(json.dumps(items), encoding="utf-8")
+            page = review.render_review(run).read_text(encoding="utf-8")
+        self.assertIn(".badge.expired{", page)
+        self.assertIn("Expired — run refresh-items", review_markup(page))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

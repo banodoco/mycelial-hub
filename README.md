@@ -22,8 +22,8 @@ The workspace is a three-record Otto spine plus the material a run needs:
 - [`voice/`](voice/pom-voice.md) — Peter's actual voice, plus verbatim [exemplars](voice/exemplars) of real
   posted chains to calibrate against.
 - `scripts/` — the `bndc_update.py` toolkit (`close-last`, `collect`, `check-members`, `diff-last`, `fetch-x`,
-  `creator-posts`, `stage`, `refresh`, `render`, `validate`) and its tests. Raw research, review and media
-  scratch stay in the gitignored `.local/<YYYY-MM-DD>/`.
+  `creator-posts`, `stage`, `refresh`, `refresh-items`, `render`, `validate`) and its tests. Raw research,
+  review and media scratch stay in the gitignored `.local/<YYYY-MM-DD>/`.
 
 ## Quickstart
 
@@ -67,6 +67,12 @@ python3 scripts/bndc_update.py creator-posts "<id-or-name>" --days 14 --media-on
 # Render the self-contained review page (Draft Message Cards + shortlist).
 python3 scripts/review.py .local/<YYYY-MM-DD>
 #   or: python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md
+
+# Renew the expired media on a run folder (in place) and re-render review.html.
+#   <run_dir> is the .local/<YYYY-MM-DD> folder collect wrote. Needs a bot token for the
+#   fast Discord-REST route; otherwise it falls back to paced `hivemind media`.
+python3 scripts/bndc_update.py refresh-items .local/<YYYY-MM-DD> [--all]
+python3 scripts/bndc_update.py refresh-items .local/<YYYY-MM-DD> --sources highlights pom_reacted
 
 # Stage a new visual to the public staging channel, then refresh + validate.
 # Staging talks straight to Discord's REST v10 API with the standard library — no bot

@@ -349,7 +349,16 @@ def media_embed(url: str, kind: str | None = None, *, eager_preview: bool = Fals
     kind = kind or media_kind(url)
     href = esc(url)
     expiry = url_expiry(url)
-    meta = f'<span class="exp">expires {esc(expiry)}</span>' if expiry else ""
+    moment = parse_utc(expiry) if expiry else None
+    if moment is not None and moment <= datetime.now(timezone.utc):
+        # A dead black player with no explanation is the worst outcome; name the
+        # cause and the fix right beside the caption link.
+        meta = (
+            f'<span class="badge expired" title="expired {esc(expiry)}">'
+            "Expired — run refresh-items</span>"
+        )
+    else:
+        meta = f'<span class="exp">expires {esc(expiry)}</span>' if expiry else ""
     if kind == "video":
         if eager_preview:
             src = esc(preview_video_src(url))
@@ -696,6 +705,7 @@ input[type=search],select{font:inherit;font-size:13px;padding:7px 10px;border-ra
 .badge.no_share{color:var(--bad);border-color:rgba(251,113,133,.45)}
 .badge.unverified{color:var(--grey)}
 .badge.edited{color:var(--accent);border-color:rgba(125,211,252,.45)}
+.badge.expired{color:var(--bad);border-color:rgba(251,113,133,.55)}
 .chip{font:11.5px var(--mono);color:var(--muted);background:var(--surface-2);
   padding:2px 8px;border-radius:6px}
 .prose p{margin:0 0 8px}
@@ -883,7 +893,10 @@ function mediaEmbed(url, eagerPreview) {
   const kind = mediaKind(url);
   const href = esc(url);
   const expiry = urlExpiry(url);
-  const meta = expiry ? '<span class="exp">expires ' + esc(expiry) + "</span>" : "";
+  const expiryMs = expiry ? Date.parse(expiry) : NaN;
+  const meta = (expiryMs && expiryMs <= Date.now())
+    ? '<span class="badge expired" title="expired ' + esc(expiry) + '">Expired — run refresh-items</span>'
+    : (expiry ? '<span class="exp">expires ' + esc(expiry) + "</span>" : "");
   let inner = '<a href="' + href + '" target="_blank" rel="noopener">' + esc(url) + "</a>";
   if (kind === "video") {
     // Draft cards show their first frame at once; shortlist cards stay inert until
