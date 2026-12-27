@@ -12,7 +12,8 @@ collect        Resolve a window, query Hivemind, write ``items.json`` /
                ``candidates.md`` and render ``review.html`` into the run folder.
 check-members  Privacy + short-name resolver for a member id or name.
 diff-last      Compare a draft against the last posted ``#updates`` chain.
-stage          Upload a new visual to the staging channel via the BNDC bot repo.
+stage          Upload a new visual to the staging channel via the BNDC bot repo
+               (needs ``DISCORD_BOT_TOKEN`` or ``BNDC_BOT_TOKEN_CMD``).
 refresh        Renew Discord CDN URLs (bot repo if available, else ``hivemind``).
 render         Delegate to ``scripts/review.py``.
 validate       Enforce length, placeholder, repeat-ping, privacy and URL rules.
@@ -68,6 +69,9 @@ CHANNEL_MICROGRANTS = 1479173703441846404
 DEFAULT_STAGING_CHANNEL = os.environ.get("BNDC_STAGING_CHANNEL_ID", str(CHANNEL_SUB_TEST_1))
 BOT_REPO_ENV = "BNDC_BOT_REPO"
 BOT_REPO_FALLBACK = Path.home() / "Documents" / "brain-of-bndc"
+BOT_TOKEN_ENV = "DISCORD_BOT_TOKEN"
+BOT_TOKEN_CMD_ENV = "BNDC_BOT_TOKEN_CMD"
+UPDATES_DIR = Path("updates")
 
 CHAIN_GAP = timedelta(hours=2)
 PLACEHOLDERS = ("[PICK", "[UPLOAD", "[MEDIA", "<!--")
@@ -788,7 +792,9 @@ def bot_tools(repo: Path | None) -> Path | None:
     return tools if tools.is_file() else None
 
 
-def upload_to_stage(target: Path, channel_id, caption: str = "") -> str | None:
+def upload_to_stage(
+    target: Path, channel_id, caption: str = "", token: str | None = None
+) -> str | None:
     """Upload ``target`` with the BNDC bot; return the first CDN URL, or ``None``."""
     repo = bot_repo(required=True)
     tools = bot_tools(repo)
@@ -797,7 +803,10 @@ def upload_to_stage(target: Path, channel_id, caption: str = "") -> str | None:
     command = [sys.executable, str(tools), "api-upload", str(channel_id), str(target)]
     if caption:
         command += ["--caption", caption]
-    result = subprocess.run(command, capture_output=True, text=True)
+    env = dict(os.environ)
+    if token:
+        env[BOT_TOKEN_ENV] = token
+    result = subprocess.run(command, capture_output=True, text=True, env=env)
     sys.stdout.write(result.stdout)
     sys.stderr.write(result.stderr)
     if result.returncode != 0:
@@ -807,11 +816,44 @@ def upload_to_stage(target: Path, channel_id, caption: str = "") -> str | None:
     return urls[0] if urls else None
 
 
+TOKEN_HELP = (
+    "Staging needs a Discord bot token. Provide one of:\n"
+    f"  export {BOT_TOKEN_ENV}=<bot-token>\n"
+    f"  export {BOT_TOKEN_CMD_ENV}='<command printing the token>'\n"
+    f"    e.g. export {BOT_TOKEN_CMD_ENV}='op read op://mycelial/bndc-bot/token'\n"
+    "The token is read once for this run and is never written to the repository."
+)
+
+
+def resolve_bot_token() -> str | None:
+    """The Discord bot token, from ``DISCORD_BOT_TOKEN`` or ``BNDC_BOT_TOKEN_CMD``."""
+    token = os.environ.get(BOT_TOKEN_ENV, "").strip()
+    if token:
+        return token
+    command = os.environ.get(BOT_TOKEN_CMD_ENV, "").strip()
+    if not command:
+        return None
+    result = subprocess.run(command, shell=True, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(
+            f"{BOT_TOKEN_CMD_ENV} exited {result.returncode}: "
+            f"{result.stderr.strip() or 'no error output'}"
+        )
+    token = result.stdout.strip()
+    if not token:
+        raise SystemExit(f"{BOT_TOKEN_CMD_ENV} produced no token on stdout")
+    return token
+
+
 def cmd_stage(args) -> int:
     target = Path(args.file)
     if not target.is_file():
         raise SystemExit(f"no such file: {target}")
-    url = upload_to_stage(target, args.channel_id, args.caption)
+    token = resolve_bot_token()
+    if not token:
+        print(TOKEN_HELP, file=sys.stderr)
+        return 2
+    url = upload_to_stage(target, args.channel_id, args.caption, token=token)
     if url is None:
         return 1
     print(f"\nCDN url: {url}")
@@ -1294,6 +1336,10 @@ def cmd_fetch_x(args) -> int:
         print("no valid status URLs given", file=sys.stderr)
         return 2
 
+    if args.stage and not resolve_bot_token():
+        print(TOKEN_HELP, file=sys.stderr)
+        return 2
+
     out_dir = (
         Path(args.out_dir)
         if args.out_dir
@@ -1458,6 +1504,31 @@ def cmd_creator_posts(args) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# draft resolution (run folder ↔ committed updates/ record)
+# --------------------------------------------------------------------------- #
+
+
+def resolve_draft_path(target, draft=None) -> Path | None:
+    """Locate the draft for ``target``: a run folder or a direct markdown file.
+
+    ``target`` is either a direct markdown file (e.g. ``updates/2026-12-27.md``)
+    or a run folder (e.g. ``.local/2026-12-27``). For a folder, an explicit
+    ``draft`` wins, else ``<folder>/draft.md``, else the committed
+    ``updates/<folder.name>.md``. Returns ``None`` when nothing matches.
+    """
+    if draft:
+        path = Path(draft)
+        return path if path.is_file() else None
+    path = Path(target)
+    if path.is_file():
+        return path
+    for candidate in (path / "draft.md", UPDATES_DIR / f"{path.name}.md"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+# --------------------------------------------------------------------------- #
 # validate
 # --------------------------------------------------------------------------- #
 
@@ -1509,10 +1580,14 @@ PRIVACY_FIXUP = {
 
 
 def cmd_validate(args) -> int:
-    run_dir = Path(args.run_dir)
-    draft_path = run_dir / "draft.md"
-    if not draft_path.is_file():
-        print(f"no draft.md in {run_dir}", file=sys.stderr)
+    target = Path(args.run_dir)
+    draft_path = resolve_draft_path(target, getattr(args, "draft", None))
+    if draft_path is None:
+        print(
+            f"no draft found for {target} "
+            f"(looked for draft.md in a run folder and {UPDATES_DIR}/<name>.md)",
+            file=sys.stderr,
+        )
         return 2
     draft = review.parse_draft(draft_path.read_text(encoding="utf-8"))
     messages = draft["messages"]
@@ -1584,7 +1659,14 @@ def cmd_validate(args) -> int:
 
 
 def cmd_render(args) -> int:
-    print(f"wrote {review.render_review(args.run_dir)}")
+    target = Path(args.run_dir)
+    draft_path = resolve_draft_path(target, getattr(args, "draft", None))
+    if target.is_dir():
+        run_dir, out_path = target, target / "review.html"
+    else:
+        run_dir, out_path = target.parent, target.parent / f"{target.stem}.review.html"
+    written = review.render_review(run_dir, out_path=out_path, draft_path=draft_path)
+    print(f"wrote {written}")
     return 0
 
 
@@ -1658,11 +1740,19 @@ def build_parser() -> argparse.ArgumentParser:
     creator.set_defaults(func=cmd_creator_posts)
 
     render = subparsers.add_parser("render", help="regenerate review.html")
-    render.add_argument("run_dir")
+    render.add_argument(
+        "run_dir",
+        help="run folder, or a draft markdown file like updates/2026-12-27.md",
+    )
+    render.add_argument("--draft", help="explicit draft markdown when run_dir is a folder")
     render.set_defaults(func=cmd_render)
 
-    validate = subparsers.add_parser("validate", help="check draft.md before posting")
-    validate.add_argument("run_dir")
+    validate = subparsers.add_parser("validate", help="check a draft before posting")
+    validate.add_argument(
+        "run_dir",
+        help="run folder, or a draft markdown file like updates/2026-12-27.md",
+    )
+    validate.add_argument("--draft", help="explicit draft markdown when run_dir is a folder")
     validate.add_argument("--nitro", action="store_true", help="allow 4000 char messages")
     validate.add_argument("--check-urls", action="store_true")
     validate.add_argument("--check-privacy", action="store_true")

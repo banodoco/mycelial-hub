@@ -151,6 +151,25 @@ def _parse_kv(block: str) -> dict:
     return data
 
 
+MESSAGES_START = "<!-- messages:start -->"
+MESSAGES_END = "<!-- messages:end -->"
+
+
+def extract_messages_block(text: str) -> str:
+    """Return only what sits between the ``<!-- messages:start/end -->`` markers.
+
+    A committed update record (``updates/YYYY-MM-DD.md``) wraps its Discord
+    messages in those markers, keeping the Otto record header above them and a
+    ``## Sources`` table below. When either marker is absent the text is
+    returned unchanged, so a plain ``draft.md`` parses exactly as before.
+    """
+    start = text.find(MESSAGES_START)
+    end = text.find(MESSAGES_END)
+    if start == -1 or end < start:
+        return text
+    return text[start + len(MESSAGES_START):end]
+
+
 def split_messages(body: str) -> list[str]:
     """Split a draft body into ordered messages on standalone ``---`` lines."""
     messages: list[str] = []
@@ -168,6 +187,7 @@ def split_messages(body: str) -> list[str]:
 def parse_draft(text: str) -> dict:
     """``{"frontmatter": {...}, "body": str, "messages": [str, ...]}``."""
     frontmatter, body = parse_frontmatter(text)
+    body = extract_messages_block(body)
     return {"frontmatter": frontmatter, "body": body, "messages": split_messages(body)}
 
 
@@ -292,8 +312,8 @@ def load_items(run_dir: Path) -> dict | None:
         return None
 
 
-def load_draft(run_dir: Path) -> dict | None:
-    path = run_dir / "draft.md"
+def load_draft(run_dir: Path, draft_path=None) -> dict | None:
+    path = Path(draft_path) if draft_path else run_dir / "draft.md"
     if not path.is_file():
         return None
     try:
@@ -727,11 +747,15 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
     )
 
 
-def render_review(run_dir, out_path=None) -> Path:
-    """Render ``review.html`` for ``run_dir``; returns the written path."""
+def render_review(run_dir, out_path=None, draft_path=None) -> Path:
+    """Render ``review.html`` for ``run_dir``; returns the written path.
+
+    ``draft_path`` overrides the ``<run_dir>/draft.md`` default, so a run folder
+    can render the committed ``updates/YYYY-MM-DD.md`` record as its draft.
+    """
     run_path = Path(run_dir)
     items = load_items(run_path)
-    draft = load_draft(run_path)
+    draft = load_draft(run_path, draft_path)
     html = build_html(run_path, items, draft)
     target = Path(out_path) if out_path else run_path / "review.html"
     target.parent.mkdir(parents=True, exist_ok=True)

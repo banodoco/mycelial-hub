@@ -25,3 +25,13 @@ fields = { Channel = { type = "text", required = true }, Destination = { type = 
 name = "formats"
 files = ["formats/*.md"]
 fields = { Format = { type = "text", required = true }, Channels = { type = "ref", ref = "channel", many = true }, Summary = { type = "text", required = true } }
+
+# An `update` is one vetted draft or posted update, archived on GitHub as
+# `updates/YYYY-MM-DD.md`: the Otto record header above, the Discord messages
+# between the `<!-- messages:start/end -->` markers, and a `## Sources` table
+# below. Raw, unvetted research stays in the gitignored `.local/<date>/` folder.
+
+[kinds.update]
+name = "updates"
+files = ["updates/[0-9]*.md"]
+fields = { Channel = { type = "ref", ref = "channel", required = true }, Formats = { type = "ref", ref = "format", many = true, required = true }, Date = { type = "text", required = true }, Status = { type = "lifecycle", required = true, categories = { draft = "active", posted = "done", skipped = "done" } } }

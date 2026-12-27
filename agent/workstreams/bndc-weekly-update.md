@@ -13,17 +13,19 @@ in Peter's voice as recorded in [voice/pom-voice.md](../../voice/pom-voice.md).
 ## When to use
 
 Use this whenever Peter wants a community update drafted — a weekly roundup, a "thoughts" post, or a lazy
-"Ideogram is out" note. It starts a run folder under `.local/<YYYY-MM-DD>/` and ends at a rendered
-`review.html` whose Draft Message Cards Peter can copy from. It never posts. Do not use it to change a
-committed `channels/*` or `formats/*` record — those are read-only inputs to a run.
+"Ideogram is out" note. The canonical draft is the committed record `updates/<YYYY-MM-DD>.md`; ephemeral
+research and scratch live in `.local/<YYYY-MM-DD>/`. It ends at a rendered `review.html` whose Draft Message
+Cards Peter can copy from. It never posts. Do not use it to change a committed `channels/*` or `formats/*`
+record — those are read-only inputs to a run.
 
 ## Outcome
 
-A run folder `.local/<YYYY-MM-DD>/` containing `items.json`, `candidates.md`, `draft.md`, `review.html`,
-`transcripts/` and `media/` — where `draft.md` is the ordered message chain, every message within its
-2,000-character (or 4,000-character Nitro) limit, every name privacy-checked, every media URL live, and no
-raw member ID or expiring CDN URL anywhere. Plus at most a few crisp proposed edits to
-[voice/pom-voice.md](../../voice/pom-voice.md) from calibrating against last week's real post.
+The committed record `updates/<YYYY-MM-DD>.md` — the ordered message chain between its
+`<!-- messages:start/end -->` markers, every message within its 2,000-character (or 4,000-character Nitro)
+limit, every name privacy-checked, every media URL live, and a `## Sources` table with durable permalinks.
+The run folder `.local/<YYYY-MM-DD>/` (`items.json`, `candidates.md`, `draft.md`, `review.html`,
+`transcripts/`, `media/`) is gitignored scratch and never committed. Plus at most a few crisp proposed edits
+to [voice/pom-voice.md](../../voice/pom-voice.md) from calibrating against last week's real post.
 
 ## Inputs
 
@@ -39,8 +41,9 @@ Optional helpers when present: `ffmpeg`/`ffprobe` (transcode oversized media to 
 
 ## Procedure
 
-Run from the workspace root. Committed `formats/*` and `channels/*` are **read-only**; every artefact this
-procedure produces lives in `.local/<YYYY-MM-DD>/`.
+Run from the workspace root. Committed `formats/*` and `channels/*` are **read-only**. The one committed
+artefact is `updates/<YYYY-MM-DD>.md`; everything else this procedure produces is ephemeral scratch under
+`.local/<YYYY-MM-DD>/`.
 
 ### 0. Calibrate (every run, both paths)
 
@@ -60,16 +63,20 @@ default when he has already decided what the post is about.
    message and its reactions. Anything unresolved is `unverified` and does not go in. To find a specific
    creator's recent posts (across every channel) instead of browsing week by week, use
    `creator-posts <id-or-name> --days 14 --media-only`.
-2. Draft into `.local/<YYYY-MM-DD>/draft.md` in his voice, one idea per message, separated by `---`.
+2. Draft the messages between `<!-- messages:start -->` and `<!-- messages:end -->` in
+   `updates/<YYYY-MM-DD>.md` in his voice, one idea per message, separated by `---` (keep a working copy in
+   `.local/<YYYY-MM-DD>/draft.md` if useful — it parses identically without the markers).
 3. Render `review.html` early so he can read it while you keep working:
-   `python3 scripts/review.py .local/<YYYY-MM-DD>`.
+   `python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md`.
 4. Produce or fetch the visuals and stage the new ones to the public staging channel `#sub_test_1`:
-   `python3 scripts/bndc_update.py stage <file> --caption "..."`. For media that lives on X, pull the
-   metadata and media in one step — `fetch-x <status-url>` prints the `vxtwitter_url` and media URLs, and
-   `fetch-x <status-url> --stage` downloads the best MP4 (transcoding under `--max-mb` when needed) and
-   uploads it, returning the fresh Discord CDN URL.
-5. `refresh` the staged message IDs and `validate` the run, then hand Peter the rendered cards to **Copy
-   1…N** and post himself.
+   `python3 scripts/bndc_update.py stage <file> --caption "..."`. Staging needs a Discord bot token — set
+   `DISCORD_BOT_TOKEN`, or `BNDC_BOT_TOKEN_CMD` to a command whose stdout is the token (`stage` prints this
+   guidance when it is missing). For media that lives on X, pull the metadata and media in one step —
+   `fetch-x <status-url>` prints the `vxtwitter_url` and media URLs, and `fetch-x <status-url> --stage`
+   downloads the best MP4 (transcoding under `--max-mb` when needed) and uploads it, returning the fresh
+   Discord CDN URL.
+5. `refresh` the staged message IDs and `validate updates/<YYYY-MM-DD>.md`, then hand Peter the rendered
+   cards to **Copy 1…N** and post himself.
 
 **Path B — Pre-Prep Shortlist (Agent-led → Pom builds on top).** Use this when Peter has not decided yet.
 The agent leads first, then Peter builds.
@@ -101,12 +108,14 @@ Either way, the drafting core is identical: draft → render early → stage vis
   `stage`; never to `#updates`.
 - `refresh <msg_id>` the staged messages (bot, or sequential `hivemind media`), verify each with a
   `Range: bytes=0-0` request, and record the earliest `ex=` you still rely on.
-- `validate .local/<YYYY-MM-DD> [--nitro] [--check-urls] [--check-privacy]` before you hand it over.
+- `validate updates/<YYYY-MM-DD>.md [--nitro] [--check-urls] [--check-privacy]` (or a run folder, with
+  `--draft`) before you hand it over.
 
 ## Completion
 
-Done when: the run folder exists under `.local/<YYYY-MM-DD>/`; `validate` passes (character limits, live
-URLs, privacy); every name is verified and no raw member ID or expiring CDN URL is present; `review.html`
+Done when: `updates/<YYYY-MM-DD>.md` exists with its six (or N) messages between the markers and its
+`## Sources` table; `validate` passes (character limits, live URLs, privacy); every name is verified; the
+gitignored run folder `.local/<YYYY-MM-DD>/` holds the research, review and media scratch; `review.html`
 renders the Draft Message Cards with per-message Copy buttons and the playable shortlist; and any proposed
 [voice/pom-voice.md](../../voice/pom-voice.md) updates from `diff-last` are recorded. Peter posts it himself
 — the run ends at the rendered cards, never at a posted message.

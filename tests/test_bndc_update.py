@@ -15,10 +15,12 @@ import contextlib
 import copy
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -580,7 +582,8 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, _, err = self.run_cli(["validate", tmp])
             self.assertEqual(code, 2)
-            self.assertIn("no draft.md", err)
+            self.assertIn("no draft found", err)
+            self.assertIn("draft.md", err)
 
     def test_render_subcommand_writes_html(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -828,6 +831,146 @@ class CreatorPostsTests(unittest.TestCase):
         now = bu.parse_iso("2026-12-27T00:00:00Z")
         self.assertEqual(bu.creator_posts_since(14, now=now), "2026-12-13T00:00:00+00:00")
         self.assertEqual(bu.creator_posts_since(0, now=now), "2026-12-27T00:00:00+00:00")
+
+
+# --------------------------------------------------------------------------- #
+# committed update records (updates/YYYY-MM-DD.md)
+# --------------------------------------------------------------------------- #
+
+UPDATE_TEXT = """# Banodoco Update — 2026-12-27
+
+**Channel:** bndc-updates
+**Formats:** showcase
+**Date:** 2026-12-27
+**Status:** draft
+
+<!-- messages:start -->
+Hey @everyone, welcome!
+
+First message body.
+
+---
+
+Second <@123> message with a link https://example.com/a
+<!-- messages:end -->
+
+## Sources
+
+| Msg | Creator | Source permalink / URL | Media |
+|---|---|---|---|
+| 1 | someone | https://example.com/a | `clip.mp4` |
+"""
+
+
+class UpdateRecordParsingTests(unittest.TestCase):
+    def test_markers_extract_only_the_messages(self):
+        parsed = review.parse_draft(UPDATE_TEXT)
+        self.assertEqual(len(parsed["messages"]), 2)
+        self.assertTrue(parsed["messages"][0].startswith("Hey @everyone"))
+        self.assertIn("Second <@123> message", parsed["messages"][1])
+        for stripped in ("Banodoco Update", "**Channel:**", "## Sources", "messages:start"):
+            self.assertNotIn(stripped, parsed["body"])
+
+    def test_markers_are_not_treated_as_placeholders(self):
+        report = bu.validate_draft(review.parse_draft(UPDATE_TEXT)["messages"])
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["message_count"], 2)
+
+    def test_html_comment_inside_message_still_blocks(self):
+        text = UPDATE_TEXT.replace("First message body.", "First <!-- trim me --> body.")
+        report = bu.validate_draft(review.parse_draft(text)["messages"])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("placeholder" in error for error in report["errors"]), report["errors"])
+
+    def test_markerless_body_is_unchanged(self):
+        self.assertEqual(review.extract_messages_block("no markers here"), "no markers here")
+        # An unpaired marker leaves the text untouched, so a plain draft never breaks.
+        self.assertEqual(
+            review.extract_messages_block("a\n<!-- messages:start -->\nb"),
+            "a\n<!-- messages:start -->\nb",
+        )
+
+
+class UpdateRecordCliTests(unittest.TestCase):
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = bu.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_validate_accepts_update_file_directly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "2026-12-27.md"
+            path.write_text(UPDATE_TEXT, encoding="utf-8")
+            code, out, err = self.run_cli(["validate", str(path)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("messages: 2", out)
+
+    def test_validate_run_dir_with_explicit_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "2026-12-27"
+            run.mkdir()
+            draft = Path(tmp) / "rec.md"
+            draft.write_text(UPDATE_TEXT, encoding="utf-8")
+            code, out, err = self.run_cli(["validate", str(run), "--draft", str(draft)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("messages: 2", out)
+
+    def test_render_run_dir_with_update_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "2026-12-27"
+            run.mkdir()
+            (run / "items.json").write_text("{}", encoding="utf-8")
+            draft = Path(tmp) / "2026-12-27.md"
+            draft.write_text(UPDATE_TEXT, encoding="utf-8")
+            code, out, err = self.run_cli(["render", str(run), "--draft", str(draft)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("review.html", out)
+            html = (run / "review.html").read_text(encoding="utf-8")
+            self.assertIn("Message 1 of 2", html)
+            self.assertIn("First message body.", html)
+
+    def test_resolve_draft_prefers_draft_md_then_updates_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / ".local" / "2026-12-27"
+            run.mkdir(parents=True)
+            updates = root / "updates"
+            updates.mkdir()
+            (updates / "2026-12-27.md").write_text("x\n", encoding="utf-8")
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                self.assertEqual(
+                    bu.resolve_draft_path(run), Path("updates") / "2026-12-27.md"
+                )
+                (run / "draft.md").write_text("y\n", encoding="utf-8")
+                self.assertEqual(bu.resolve_draft_path(run), run / "draft.md")
+                direct = updates / "2026-12-27.md"
+                self.assertEqual(bu.resolve_draft_path(direct), direct)
+            finally:
+                os.chdir(cwd)
+
+
+# --------------------------------------------------------------------------- #
+# stage: bot token resolution
+# --------------------------------------------------------------------------- #
+
+
+class BotTokenTests(unittest.TestCase):
+    def test_env_token_used_directly(self):
+        with mock.patch.dict(os.environ, {bu.BOT_TOKEN_ENV: " tok "}, clear=True):
+            self.assertEqual(bu.resolve_bot_token(), "tok")
+
+    def test_command_token_used_when_env_absent(self):
+        with mock.patch.dict(
+            os.environ, {bu.BOT_TOKEN_CMD_ENV: "printf 'cmd-token'"}, clear=True
+        ):
+            self.assertEqual(bu.resolve_bot_token(), "cmd-token")
+
+    def test_missing_token_returns_none(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(bu.resolve_bot_token())
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 Otto workspace that holds the update *formats*, the real *voice* exemplars and the tooling that drafts and
 validates the community update before Peter posts it. It is deliberately **not** `otto-hub`, the **private**
 fleet control plane that runs Otto workers, holds credentials and drives internal automation. Treat every
-file here as world-readable: no secrets, no `.env`, no personal data, no expiring media links.
+file here as world-readable: no secrets, no `.env`, no personal data.
 
 ## What lives here
 
@@ -19,9 +19,12 @@ The workspace is a two-primitive Otto spine plus the material a run needs:
   paths and the drafting core.
 - [`voice/`](voice/pom-voice.md) — Peter's actual voice, plus verbatim [exemplars](voice/exemplars) of real
   posted chains to calibrate against.
+- [`updates/`](updates/README.md) — the committed archive of every vetted draft and posted update, one file
+  per post: `updates/YYYY-MM-DD.md`.
 - `scripts/` — the `bndc_update.py` toolkit (`collect`, `check-members`, `diff-last`, `fetch-x`,
-  `creator-posts`, `stage`, `refresh`, `render`, `validate`) and its tests. Every run writes only to
-  `.local/<YYYY-MM-DD>/`, which is gitignored.
+  `creator-posts`, `stage`, `refresh`, `render`, `validate`) and its tests. The canonical draft is the
+  committed `updates/<YYYY-MM-DD>.md`; ephemeral research, review and media scratch stay in the gitignored
+  `.local/<YYYY-MM-DD>/`.
 
 ## Quickstart
 
@@ -60,16 +63,23 @@ python3 scripts/bndc_update.py creator-posts "<id-or-name>" --days 14 --media-on
 
 # Render the self-contained review page (Draft Message Cards + shortlist).
 python3 scripts/review.py .local/<YYYY-MM-DD>
-#   or: python3 scripts/bndc_update.py render .local/<YYYY-MM-DD>
+#   or: python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md
 
 # Stage a new visual to the public staging channel, then refresh + validate.
+# Staging needs a Discord bot token (one-time setup; never committed):
+#   export DISCORD_BOT_TOKEN='<bot token>'
+#   or export BNDC_BOT_TOKEN_CMD='op read op://mycelial/bndc-bot/token'
 python3 scripts/bndc_update.py stage <file> --caption "..."
 python3 scripts/bndc_update.py refresh <msg_id>
-python3 scripts/bndc_update.py validate .local/<YYYY-MM-DD> --check-urls --check-privacy
+python3 scripts/bndc_update.py validate updates/<YYYY-MM-DD>.md --check-urls --check-privacy
 ```
 
-Optional environment variables (never committed): `BNDC_BOT_REPO` (path to the bot checkout used by `stage`),
-`BNDC_STAGING_CHANNEL_ID` (defaults to the public staging channel `#sub_test_1`), and
+The canonical draft is `updates/<YYYY-MM-DD>.md`, which you `validate` and commit; `validate` and `render`
+also accept a run folder like `.local/<YYYY-MM-DD>` (using its `draft.md`, or `updates/<folder>.md`).
+
+Optional environment variables (never committed): `DISCORD_BOT_TOKEN` (the bot token used by `stage`) or
+`BNDC_BOT_TOKEN_CMD` (a command whose stdout is that token), `BNDC_BOT_REPO` (path to the bot checkout used by
+`stage`), `BNDC_STAGING_CHANNEL_ID` (defaults to the public staging channel `#sub_test_1`), and
 `BNDC_IMAGE_GEN_SCRIPT` (an optional image-generation helper).
 
 ## Governance
