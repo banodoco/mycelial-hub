@@ -16,6 +16,7 @@ diff-last      Compare a draft record against the last posted ``#updates`` chain
 stage          Upload a visual to the staging channel over the Discord REST API
                (needs ``DISCORD_BOT_TOKEN`` or ``BNDC_BOT_TOKEN_CMD``).
 refresh        Renew Discord CDN URLs (``hivemind media``, or the Discord API).
+refresh-items  Renew expired media on a run folder's shortlist and re-render.
 render         Delegate to ``scripts/review.py``.
 validate       Enforce length, placeholder, mention, privacy and URL rules.
 fetch-x        Fetch X/Twitter metadata + media (fxtwitter/vxtwitter); optionally stage.
@@ -78,6 +79,9 @@ DEFAULT_WINDOW_DAYS = 7
 NOISY_CHANNELS = ("introductions", "nsfw")
 SHORTLIST_MAX = 20
 REFRESH_PACE_SECONDS = 6.5
+REFRESH_SKEW = timedelta(hours=1)  # renew CDN urls this close to their ex= expiry
+REFRESH_MAX_HIVEMIND = 15  # paced `hivemind media` fallback budget per run
+REFRESH_RETRY_ATTEMPTS = 4  # 429 retries per message before a run gives up on it
 UPDATES_FETCH_LIMIT = 50
 CREATOR_PAGE = 100
 CREATOR_MAX_ROWS = 500
@@ -660,6 +664,21 @@ def cmd_collect(args) -> int:
     )
     shortlist = build_shortlist(items)
 
+    if not args.no_refresh:
+        token = None
+        try:
+            token = resolve_bot_token()
+        except SystemExit as exc:  # a broken BNDC_BOT_TOKEN_CMD must not sink a collect
+            warnings.append(f"media refresh: no bot token ({exc})")
+        report = refresh_shortlist_items(items, token=token)
+        if report["updated_urls"]:
+            print(
+                f"media refresh: {report['updated_urls']} url(s) renewed on "
+                f"{report['refreshed_messages']} shortlisted message(s)"
+            )
+        for entry in report["errors"]:
+            warnings.append(f"media refresh: {entry['message_id']}: {entry['error']}")
+
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "transcripts").mkdir(exist_ok=True)
     (run_dir / "media").mkdir(exist_ok=True)
@@ -1116,6 +1135,15 @@ def error_detail(exc: urllib.error.HTTPError) -> str:
         return ""
 
 
+def retry_after_seconds(exc: urllib.error.HTTPError, default: float = 1.0) -> float:
+    """Discord's ``retry_after`` from a 429 body, clamped so a run cannot stall."""
+    try:
+        delay = float(json.loads(error_detail(exc) or "{}").get("retry_after"))
+    except (AttributeError, TypeError, ValueError):
+        delay = default
+    return min(max(delay, 0.25), 10.0)
+
+
 class PayloadTooLarge(Exception):
     """Discord answered HTTP 413 (Payload Too Large) for an upload."""
 
@@ -1354,6 +1382,196 @@ def refresh_via_hivemind(message_ids: list[str]) -> dict:
     return results
 
 
+def is_discord_cdn_url(url) -> bool:
+    """True for a signed Discord CDN attachment URL (``cdn.discordapp.com`` …)."""
+    return bool(url) and bool(review.DIRECT_MEDIA_HOST_RE.match(str(url)))
+
+
+def media_is_expired(url: str, now: datetime, *, force: bool = False,
+                     skew: timedelta = REFRESH_SKEW) -> bool:
+    """True when a CDN url has passed — or is within ``skew`` of — its ``ex=`` expiry."""
+    if force:
+        return True
+    expiry = url_expiry(url)
+    if not expiry:
+        return False  # unsigned URLs (no ``ex=``) do not expire
+    return parse_iso(expiry) <= now.astimezone(timezone.utc) + skew
+
+
+def _refresh_target(item: dict) -> tuple[str, str]:
+    return (
+        str(item.get("channel_id") or ""),
+        str(item.get("message_id") or item.get("id") or ""),
+    )
+
+
+def _thread_media(message_id, channel_id, token) -> list | None:
+    """Retry a 404ed lookup as a forum thread, whose id *is* its starter message id.
+
+    ``collect`` records the parent forum channel (``#resources``) for a post, so
+    the REST route 404s; addressing the thread by the message id resolves it.
+    Returns ``None`` — not an empty list — when the message really is gone.
+    """
+    if str(message_id) == str(channel_id):
+        return None
+    try:
+        return list(fetch_message_media(message_id, message_id, token) or []) or None
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def _refresh_error(key: tuple[str, str], message) -> dict:
+    channel_id, message_id = key
+    return {"channel_id": channel_id, "message_id": message_id, "error": str(message)}
+
+
+def _stale_media(item: dict, now: datetime, force: bool) -> list[dict]:
+    return [
+        entry
+        for entry in item.get("media") or []
+        if is_discord_cdn_url(entry.get("url"))
+        and media_is_expired(entry["url"], now, force=force)
+    ]
+
+
+def _replace_urls(text: str, mapping: dict[str, str]) -> tuple[str, int]:
+    """Swap every expired CDN url inside ``text`` for its fresh counterpart."""
+    if not text:
+        return text, 0
+    swapped = 0
+    for old, new in mapping.items():
+        if not old or old == new:
+            continue
+        count = text.count(old)
+        if count:
+            text = text.replace(old, new)
+            swapped += count
+    return text, swapped
+
+
+def _apply_fresh_urls(item: dict, fresh_urls: list, now: datetime, force: bool) -> int:
+    """Rewrite one item's expired CDN urls in both ``media`` and ``content``."""
+    stale = _stale_media(item, now, force)
+    if not stale:
+        return 0
+    by_path: dict[str, str] = {}
+    for url in fresh_urls:
+        by_path.setdefault(review.url_path(str(url)), str(url))
+    mapping: dict[str, str] = {}
+    for index, entry in enumerate(stale):
+        old = entry["url"]
+        new = by_path.get(review.url_path(old))
+        if new is None and index < len(fresh_urls):
+            new = str(fresh_urls[index])  # filenames moved; keep Discord's own order
+        if new and new != old:
+            mapping[old] = new
+    if not mapping:
+        return 0
+    for entry in item.get("media") or []:
+        replacement = mapping.get(entry.get("url"))
+        if replacement:
+            entry["url"] = replacement
+    if item.get("content"):
+        item["content"] = _replace_urls(item["content"], mapping)[0]
+    return len(mapping)
+
+
+def refresh_shortlist_items(
+    items: list[dict], *, token: str | None = None, now: datetime | None = None,
+    force: bool = False, all_items: bool = False, sources: set[str] | None = None,
+) -> dict:
+    """Renew the expired Discord CDN media on the shortlisted items, in place.
+
+    ``review.html`` opens on the shortlist, so a run whose attachments have
+    passed their signed ``ex=`` expiry shows dead players until every shortlisted
+    card is renewed. With a bot ``token`` this uses the Discord REST API (no
+    10/min edge limit); without one it falls back to paced ``hivemind media``,
+    capped at ``REFRESH_MAX_HIVEMIND`` messages per run. ``all_items=True``
+    widens the scope beyond ``shortlist=True``; ``sources`` adds the items behind
+    named review tabs (``highlights``, ``pom_reacted``) so those tabs play too;
+    ``force=True`` renews even URLs that are still fresh.
+
+    Returns ``{"refreshed_messages", "updated_urls", "skipped_fresh", "errors"}``
+    and never raises for a single deleted/404 message.
+    """
+    moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    report: dict = {"refreshed_messages": 0, "updated_urls": 0, "skipped_fresh": 0, "errors": []}
+    targets: dict[tuple[str, str], list[dict]] = {}
+    for item in items:
+        extra = bool(sources and sources.intersection(item.get("sources") or []))
+        if not (all_items or item.get("shortlist") or extra):
+            continue
+        if not any(is_discord_cdn_url(m.get("url")) for m in item.get("media") or []):
+            continue
+        if not _stale_media(item, moment, force):
+            report["skipped_fresh"] += 1
+            continue
+        targets.setdefault(_refresh_target(item), []).append(item)
+    if not targets:
+        return report
+
+    keys = list(targets)
+    fresh: dict[tuple[str, str], list | None] = {}
+    if token:
+        for key in keys:
+            channel_id, message_id = key
+            attempt = 0
+            while True:
+                try:
+                    fresh[key] = list(fetch_message_media(message_id, channel_id, token) or [])
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429 and attempt < REFRESH_RETRY_ATTEMPTS:
+                        attempt += 1
+                        time.sleep(retry_after_seconds(exc))
+                        continue
+                    fresh[key] = _thread_media(message_id, channel_id, token)
+                    if fresh[key] is None:
+                        detail = f"HTTP {exc.code} {exc.reason}: {error_detail(exc)}".strip().rstrip(":")
+                        report["errors"].append(_refresh_error(key, detail))
+                    break
+                except (urllib.error.URLError, OSError, ValueError) as exc:
+                    report["errors"].append(_refresh_error(key, exc))
+                    fresh[key] = None
+                    break
+    else:
+        paced = keys[:REFRESH_MAX_HIVEMIND]
+        unreachable: set = set()
+        try:
+            lookup = refresh_via_hivemind([message_id for _, message_id in paced])
+        except OSError as exc:  # `hivemind` missing/not executable must not sink collect
+            lookup = {}
+            unreachable = set(paced)
+            for key in paced:
+                report["errors"].append(_refresh_error(key, f"hivemind unavailable: {exc}"))
+        for key in keys:
+            if key in unreachable:
+                continue
+            if key not in paced:
+                report["errors"].append(_refresh_error(
+                    key,
+                    f"paced hivemind fallback is capped at {REFRESH_MAX_HIVEMIND} "
+                    "messages per run; rerun to renew the rest",
+                ))
+                continue
+            urls = [str(url) for url in lookup.get(key[1]) or []]
+            if urls:
+                fresh[key] = urls
+            else:
+                report["errors"].append(
+                    _refresh_error(key, "hivemind media returned nothing (deleted or not indexed)")
+                )
+
+    for key, group in targets.items():
+        urls = fresh.get(key)
+        if not urls:
+            continue
+        for item in group:
+            report["updated_urls"] += _apply_fresh_urls(item, urls, moment, force)
+        report["refreshed_messages"] += 1
+    return report
+
+
 def cmd_refresh(args) -> int:
     message_ids = [str(m) for m in args.message_ids]
     token = resolve_bot_token() if args.channel_id else None
@@ -1385,6 +1603,34 @@ def cmd_refresh(args) -> int:
             )
         print(f"\nsource: {source}")
         print(f"earliest expiry: {earliest or 'unknown'}")
+    return 0
+
+
+def cmd_refresh_items(args) -> int:
+    run_dir = Path(args.run_dir)
+    items_path = run_dir / "items.json"
+    if not items_path.is_file():
+        raise SystemExit(f"no items.json in {run_dir} — run `collect` first")
+    payload = json.loads(items_path.read_text(encoding="utf-8"))
+    report = refresh_shortlist_items(
+        payload.get("items") or [],
+        token=resolve_bot_token(),
+        force=args.force,
+        all_items=args.all,
+        sources=set(args.sources or []),
+    )
+    items_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"wrote {items_path}")
+    print(
+        f"refreshed {report['updated_urls']} url(s) on {report['refreshed_messages']} message(s); "
+        f"{report['skipped_fresh']} already fresh"
+    )
+    for entry in report["errors"]:
+        print(f"warning: {entry['message_id']}: {entry['error']}", file=sys.stderr)
+    html_path = review.render_review(run_dir, draft_path=resolve_draft_path(run_dir))
+    print(f"wrote {html_path}")
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -2368,6 +2614,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=f"keep {'/'.join('#' + c for c in NOISY_CHANNELS)} chatter (excluded by default)",
     )
+    collect.add_argument(
+        "--no-refresh",
+        action="store_true",
+        help="skip the automatic Discord CDN media refresh on the shortlist",
+    )
     collect.add_argument("--guild-id", type=int, default=GUILD_ID)
     collect.add_argument("--curator-id", type=int, default=CURATOR_ID)
     collect.add_argument("--highlight-limit", type=int, default=60)
@@ -2417,6 +2668,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="use the Discord REST API for this channel (needs a bot token) instead of hivemind",
     )
     refresh.set_defaults(func=cmd_refresh)
+
+    refresh_items = subparsers.add_parser(
+        "refresh-items", help="renew expired media on a run folder's shortlist and re-render"
+    )
+    refresh_items.add_argument("run_dir", help="run folder containing items.json")
+    refresh_items.add_argument(
+        "--all", action="store_true", help="refresh every media item, not just the shortlist"
+    )
+    refresh_items.add_argument(
+        "--sources",
+        nargs="+",
+        metavar="SOURCE",
+        help="also refresh items carrying these sources (e.g. highlights pom_reacted)",
+    )
+    refresh_items.add_argument(
+        "--force", action="store_true", help="renew even URLs that are still fresh"
+    )
+    refresh_items.add_argument("--json", action="store_true")
+    refresh_items.set_defaults(func=cmd_refresh_items)
 
     fetch = subparsers.add_parser("fetch-x", help="fetch X/Twitter metadata and media")
     fetch.add_argument(

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from html import unescape as html_unescape
 from pathlib import Path
@@ -2087,6 +2088,290 @@ class RefreshTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# refresh-items: shortlist media renewal
+# --------------------------------------------------------------------------- #
+
+
+def cdn_url(message_id, *, ex, name="clip.mp4", host="cdn.discordapp.com") -> str:
+    """A signed Discord CDN attachment URL for ``message_id``."""
+    return f"https://{host}/attachments/10/{message_id}/{name}?ex={ex}&is=abc123&hm=deadbeef"
+
+
+def shortlist_item(message_id=1001, channel_id=10, *, shortlist=True, ex=None) -> dict:
+    """A ``collect`` item shaped like ``items.json`` entries."""
+    url = cdn_url(message_id, ex=ex or ex_for(datetime.now(timezone.utc) + timedelta(hours=24)))
+    return {
+        "id": str(message_id),
+        "message_id": message_id,
+        "channel_id": channel_id,
+        "shortlist": shortlist,
+        "content": url,
+        "media": [{"url": url, "kind": "video"}],
+    }
+
+
+class RefreshShortlistItemsTests(unittest.TestCase):
+    def setUp(self):
+        self.expired_ex = ex_for(datetime.now(timezone.utc) - timedelta(hours=3))
+        self.fresh_ex = ex_for(datetime.now(timezone.utc) + timedelta(hours=24))
+        self.expired = cdn_url(1001, ex=self.expired_ex)
+        self.fresh = cdn_url(1001, ex=self.fresh_ex)
+
+    def test_discord_api_refreshes_expired_shortlist_media(self):
+        item = shortlist_item(ex=self.expired_ex)
+        with mock.patch.object(bu, "fetch_message_media", return_value=[self.fresh]) as fetch:
+            report = bu.refresh_shortlist_items([item], token="tok")
+        fetch.assert_called_once_with("1001", "10", "tok")
+        self.assertEqual(report, {"refreshed_messages": 1, "updated_urls": 1,
+                                 "skipped_fresh": 0, "errors": []})
+        self.assertEqual(item["media"][0]["url"], self.fresh)
+        self.assertEqual(item["content"], self.fresh)
+
+    def test_already_fresh_items_are_skipped_without_a_fetch(self):
+        item = shortlist_item(ex=self.fresh_ex)
+        with mock.patch.object(bu, "fetch_message_media") as fetch:
+            report = bu.refresh_shortlist_items([item], token="tok")
+        fetch.assert_not_called()
+        self.assertEqual(report["skipped_fresh"], 1)
+        self.assertEqual(report["refreshed_messages"], 0)
+        self.assertEqual(report["updated_urls"], 0)
+        self.assertEqual(item["media"][0]["url"], self.fresh)
+
+    def test_url_expiring_within_the_hour_is_refreshed(self):
+        soon = ex_for(datetime.now(timezone.utc) + timedelta(minutes=30))
+        item = shortlist_item(ex=soon)
+        with mock.patch.object(bu, "fetch_message_media", return_value=[self.fresh]) as fetch:
+            report = bu.refresh_shortlist_items([item], token="tok")
+        fetch.assert_called_once()
+        self.assertEqual(report["updated_urls"], 1)
+
+    def test_non_shortlist_items_only_refreshed_with_all_items(self):
+        item = shortlist_item(shortlist=False, ex=self.expired_ex)
+        with mock.patch.object(bu, "fetch_message_media") as fetch:
+            report = bu.refresh_shortlist_items([item], token="tok")
+        fetch.assert_not_called()
+        self.assertEqual((report["refreshed_messages"], report["skipped_fresh"]), (0, 0))
+        with mock.patch.object(bu, "fetch_message_media", return_value=[self.fresh]) as fetch:
+            report = bu.refresh_shortlist_items([item], token="tok", all_items=True)
+        fetch.assert_called_once()
+        self.assertEqual(report["updated_urls"], 1)
+        self.assertEqual(item["media"][0]["url"], self.fresh)
+
+    def test_force_refreshes_fresh_urls_too(self):
+        item = shortlist_item(ex=self.fresh_ex)
+        newer = cdn_url(1001, ex=ex_for(datetime.now(timezone.utc) + timedelta(hours=48)))
+        with mock.patch.object(bu, "fetch_message_media", return_value=[newer]) as fetch:
+            report = bu.refresh_shortlist_items([item], token="tok", force=True)
+        fetch.assert_called_once()
+        self.assertEqual(report["updated_urls"], 1)
+        self.assertEqual(item["media"][0]["url"], newer)
+
+    def test_http_error_is_reported_not_raised(self):
+        item = shortlist_item(ex=self.expired_ex)
+        error = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        with mock.patch.object(bu, "fetch_message_media", side_effect=error):
+            report = bu.refresh_shortlist_items([item], token="tok")
+        self.assertEqual(report["refreshed_messages"], 0)
+        self.assertEqual(report["updated_urls"], 0)
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["message_id"], "1001")
+        self.assertIn("404", report["errors"][0]["error"])
+        self.assertEqual(item["media"][0]["url"], self.expired)
+
+    def test_rate_limited_message_is_retried_after_retry_after(self):
+        item = shortlist_item(ex=self.expired_ex)
+        limited = urllib.error.HTTPError(
+            "u", 429, "Too Many Requests", {}, io.BytesIO(b'{"retry_after": 0.25}')
+        )
+        attempts = []
+
+        def fetch(message_id, channel_id, token):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise limited
+            return [self.fresh]
+
+        with mock.patch.object(bu, "fetch_message_media", side_effect=fetch), \
+                mock.patch.object(bu.time, "sleep") as sleep:
+            report = bu.refresh_shortlist_items([item], token="tok")
+        sleep.assert_called_once_with(0.25)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["updated_urls"], 1)
+        self.assertEqual(item["media"][0]["url"], self.fresh)
+
+    def test_forum_post_404_retries_as_the_thread_channel(self):
+        item = shortlist_item(ex=self.expired_ex)  # collected as channel 10, message 1001
+        error = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        calls = []
+
+        def fetch(message_id, channel_id, token):
+            calls.append((str(message_id), str(channel_id)))
+            if str(channel_id) == "10":
+                raise error
+            return [self.fresh]
+
+        with mock.patch.object(bu, "fetch_message_media", side_effect=fetch):
+            report = bu.refresh_shortlist_items([item], token="tok")
+        self.assertEqual(calls, [("1001", "10"), ("1001", "1001")])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["updated_urls"], 1)
+        self.assertEqual(item["media"][0]["url"], self.fresh)
+
+    def test_hivemind_fallback_when_no_token(self):
+        item = shortlist_item(ex=self.expired_ex)
+        with mock.patch.object(bu, "refresh_via_hivemind",
+                               return_value={"1001": [self.fresh]}) as fallback:
+            report = bu.refresh_shortlist_items([item])
+        fallback.assert_called_once_with(["1001"])
+        self.assertEqual(report["updated_urls"], 1)
+        self.assertEqual(item["media"][0]["url"], self.fresh)
+
+    def test_missing_hivemind_binary_is_reported_not_raised(self):
+        item = shortlist_item(ex=self.expired_ex)
+        with mock.patch.object(bu, "refresh_via_hivemind",
+                               side_effect=FileNotFoundError("hivemind")):
+            report = bu.refresh_shortlist_items([item])
+        self.assertEqual(report["updated_urls"], 0)
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertIn("hivemind unavailable", report["errors"][0]["error"])
+
+    def test_each_unique_message_is_fetched_once(self):
+        first = shortlist_item(ex=self.expired_ex)
+        second = copy.deepcopy(first)
+        with mock.patch.object(bu, "fetch_message_media", return_value=[self.fresh]) as fetch:
+            report = bu.refresh_shortlist_items([first, second], token="tok")
+        fetch.assert_called_once()
+        self.assertEqual(report["refreshed_messages"], 1)
+        self.assertEqual(report["updated_urls"], 2)
+        self.assertEqual(first["media"][0]["url"], self.fresh)
+        self.assertEqual(second["media"][0]["url"], self.fresh)
+
+
+class CollectRefreshTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.run = Path(self._tmp.name) / ".local" / "2026-12-18"
+        self.expired_ex = ex_for(datetime.now(timezone.utc) - timedelta(hours=3))
+        self.fresh_ex = ex_for(datetime.now(timezone.utc) + timedelta(hours=24))
+        self.expired = cdn_url(1001, ex=self.expired_ex)
+        self.fresh = cdn_url(1001, ex=self.fresh_ex)
+        self.hive = FakeHive(
+            messages=[message(1001, channel_id=10, author_id=901, content=self.expired,
+                              reactions=40, created_at="2026-12-18T10:00:00+00:00")],
+            channels={10: "top_gens"},
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def collect(self, *extra):
+        with mock.patch.object(bu, "hive_from_env", return_value=self.hive), \
+                mock.patch.object(bu, "resolve_bot_token", return_value="tok"), \
+                mock.patch.object(bu, "fetch_message_media", return_value=[self.fresh]) as fetch:
+            code, out, err = run_cli([
+                "collect", "--run-dir", str(self.run),
+                "--since", "2026-12-18T00:00:00Z", "--until", "2026-12-19T00:00:00Z", *extra,
+            ])
+        return code, out, err, fetch
+
+    def payload(self) -> dict:
+        return json.loads((self.run / "items.json").read_text(encoding="utf-8"))
+
+    def test_collect_refreshes_expired_shortlist_media_by_default(self):
+        code, out, err, fetch = self.collect()
+        self.assertEqual(code, 0, err)
+        fetch.assert_called_once_with("1001", "10", "tok")
+        self.assertEqual(self.payload()["items"][0]["media"][0]["url"], self.fresh)
+        html = html_unescape((self.run / "review.html").read_text(encoding="utf-8"))
+        self.assertIn(f"ex={self.fresh_ex}", html)
+        self.assertNotIn(f"ex={self.expired_ex}", html)
+        self.assertIn("media refresh", out)
+
+    def test_no_refresh_flag_skips_the_media_refresh(self):
+        code, out, err, fetch = self.collect("--no-refresh")
+        self.assertEqual(code, 0, err)
+        fetch.assert_not_called()
+        self.assertEqual(self.payload()["items"][0]["media"][0]["url"], self.expired)
+        html = html_unescape((self.run / "review.html").read_text(encoding="utf-8"))
+        self.assertIn(f"ex={self.expired_ex}", html)
+        self.assertNotIn(f"ex={self.fresh_ex}", html)
+
+
+class RefreshItemsCliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.run = Path(self._tmp.name) / ".local" / "2026-12-18"
+        self.run.mkdir(parents=True)
+        self.expired_ex = ex_for(datetime.now(timezone.utc) - timedelta(hours=3))
+        self.fresh_ex = ex_for(datetime.now(timezone.utc) + timedelta(hours=24))
+        self.expired = cdn_url(1001, ex=self.expired_ex)
+        self.fresh = cdn_url(1001, ex=self.fresh_ex)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write_items(self, *items) -> None:
+        payload = {"run_dir": str(self.run), "counts": {"items": len(items)}, "items": list(items)}
+        (self.run / "items.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def refresh(self, *extra):
+        with mock.patch.object(bu, "resolve_bot_token", return_value="tok"), \
+                mock.patch.object(bu, "fetch_message_media", return_value=[self.fresh]) as fetch:
+            code, out, err = run_cli(["refresh-items", str(self.run), *extra])
+        return code, out, err, fetch
+
+    def payload(self) -> dict:
+        return json.loads((self.run / "items.json").read_text(encoding="utf-8"))
+
+    def test_updates_items_json_and_rerenders_review(self):
+        self.write_items(shortlist_item(ex=self.expired_ex))
+        code, out, err, fetch = self.refresh()
+        self.assertEqual(code, 0, err)
+        fetch.assert_called_once_with("1001", "10", "tok")
+        self.assertEqual(self.payload()["items"][0]["media"][0]["url"], self.fresh)
+        html_path = self.run / "review.html"
+        self.assertIn(str(html_path), out)
+        html = html_unescape(html_path.read_text(encoding="utf-8"))
+        self.assertIn(f"ex={self.fresh_ex}", html)
+        self.assertNotIn(f"ex={self.expired_ex}", html)
+
+    def test_json_flag_reports_the_refresh(self):
+        self.write_items(shortlist_item(ex=self.expired_ex))
+        code, out, err, fetch = self.refresh("--json")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out[out.index("{"):])
+        self.assertEqual(report["updated_urls"], 1)
+        self.assertEqual(report["refreshed_messages"], 1)
+
+    def test_all_flag_includes_non_shortlist_items(self):
+        self.write_items(shortlist_item(shortlist=False, ex=self.expired_ex))
+        code, out, err, fetch = self.refresh()
+        self.assertEqual(code, 0, err)
+        fetch.assert_not_called()
+        code, out, err, fetch = self.refresh("--all")
+        self.assertEqual(code, 0, err)
+        fetch.assert_called_once()
+        self.assertEqual(self.payload()["items"][0]["media"][0]["url"], self.fresh)
+
+    def test_sources_flag_includes_the_named_tabs(self):
+        item = shortlist_item(shortlist=False, ex=self.expired_ex)
+        item["sources"] = ["highlights"]
+        self.write_items(item)
+        code, out, err, fetch = self.refresh("--sources", "pom_reacted")
+        self.assertEqual(code, 0, err)
+        fetch.assert_not_called()
+        code, out, err, fetch = self.refresh("--sources", "highlights", "pom_reacted")
+        self.assertEqual(code, 0, err)
+        fetch.assert_called_once()
+        self.assertEqual(self.payload()["items"][0]["media"][0]["url"], self.fresh)
+
+    def test_missing_items_json_is_a_clean_error(self):
+        with self.assertRaises(SystemExit):
+            run_cli(["refresh-items", str(self.run)])
+
+
+# --------------------------------------------------------------------------- #
 # fetch-x: URL parsing and payload normalisation
 # --------------------------------------------------------------------------- #
 
@@ -2424,7 +2709,7 @@ class SourceHygieneTests(unittest.TestCase):
         text = bu.build_parser().format_help()
         for command in (
             "collect", "check-members", "close-last", "diff-last", "stage", "refresh",
-            "fetch-x", "creator-posts", "render", "validate",
+            "refresh-items", "fetch-x", "creator-posts", "render", "validate",
         ):
             self.assertIn(command, text)
 
