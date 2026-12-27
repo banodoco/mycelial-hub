@@ -22,8 +22,8 @@ The workspace is a three-record Otto spine plus the material a run needs:
 - [`voice/`](voice/pom-voice.md) — Peter's actual voice, plus verbatim [exemplars](voice/exemplars) of real
   posted chains to calibrate against.
 - `scripts/` — the `bndc_update.py` toolkit (`close-last`, `collect`, `check-members`, `diff-last`, `fetch-x`,
-  `creator-posts`, `stage`, `refresh`, `refresh-items`, `render`, `validate`) and its tests. Raw research,
-  review and media scratch stay in the gitignored `.local/<YYYY-MM-DD>/`.
+  `creator-posts`, `stage`, `refresh`, `refresh-items`, `render`, `serve`, `validate`) and its tests. Raw
+  research, review and media scratch stay in the gitignored `.local/<YYYY-MM-DD>/`.
 
 ## Quickstart
 
@@ -64,7 +64,13 @@ python3 scripts/bndc_update.py fetch-x https://x.com/<handle>/status/<id> --stag
 # Find that one great post by a creator across the whole Discord, fast.
 python3 scripts/bndc_update.py creator-posts "<id-or-name>" --days 14 --media-only
 
-# Render the self-contained review page (Draft Message Cards + shortlist).
+# Edit the draft live: serve the review page on 127.0.0.1 (loopback only, nothing
+# uploaded) and every change in the Draft Message Cards saves straight into
+# updates/<YYYY-MM-DD>.md — header and ## Sources untouched. Opens the browser; Ctrl+C stops it.
+python3 scripts/bndc_update.py serve .local/<YYYY-MM-DD>
+
+# Offline fallback, no server: a self-contained review.html over file://
+# (edits persist in this browser's localStorage; Download saves them by hand).
 python3 scripts/review.py .local/<YYYY-MM-DD>
 #   or: python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md
 
@@ -86,8 +92,8 @@ python3 scripts/bndc_update.py validate updates/<YYYY-MM-DD>.md   # privacy + UR
 
 The canonical draft and archive is `updates/<YYYY-MM-DD>.md` — read the
 [paste-ready rule](channels/bndc-updates.md#public-git-and-paste-ready-rule) before writing one. You
-`validate` and commit it; `validate` and `render` also accept a run folder like `.local/<YYYY-MM-DD>` and
-resolve it to `updates/<folder>.md`.
+`validate` and commit it; `validate`, `render` and `serve` also accept a run folder like `.local/<YYYY-MM-DD>`
+and resolve it to `updates/<folder>.md`.
 
 Optional environment variables (never committed): `DISCORD_BOT_TOKEN` (the bot token used by `stage`,
 `refresh` and `fetch-x --stage`) or `BNDC_BOT_TOKEN_CMD` (a command whose stdout is that token — e.g.

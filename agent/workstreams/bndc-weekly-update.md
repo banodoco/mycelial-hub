@@ -15,9 +15,10 @@ The procedure for turning a week of community output (plus Peter's own thoughts)
 
 Use this whenever Peter wants a community update drafted — a weekly roundup, a "thoughts" post, or a lazy
 "Ideogram is out" note. The canonical draft is the committed record `updates/<YYYY-MM-DD>.md`; raw research
-and scratch live in the gitignored `.local/<YYYY-MM-DD>/`. It ends at a rendered `review.html` whose Draft
-Message Cards Peter can copy from. It never posts. Do not use it to change a committed `channels/*` or
-`formats/*` record — those are read-only inputs to a run.
+and scratch live in the gitignored `.local/<YYYY-MM-DD>/`. It ends at a reviewable page — served live on
+loopback by `python3 scripts/bndc_update.py serve .local/<YYYY-MM-DD>`, or rendered statically — whose Draft
+Message Cards Peter edits and copies from. It never posts. Do not use it to change a committed `channels/*`
+or `formats/*` record — those are read-only inputs to a run.
 
 ## Outcome
 
@@ -77,9 +78,11 @@ default when he has already decided what the post is about.
    `creator-posts <id-or-name> --days 14 --media-only`.
 2. Draft the messages between `<!-- messages:start -->` and `<!-- messages:end -->` in
    `updates/<YYYY-MM-DD>.md` in his voice, one idea per message, separated by `---`.
-3. Render `review.html` early so he can read it while you keep working:
-   `python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft updates/<YYYY-MM-DD>.md`, then
-   `open .local/<YYYY-MM-DD>/review.html` so the playable, editable page is in front of him immediately.
+3. Serve the page live so he can read *and* edit it while you keep working:
+   `python3 scripts/bndc_update.py serve .local/<YYYY-MM-DD>`. It binds `127.0.0.1` only, opens the browser,
+   and writes every card edit straight back into `updates/<YYYY-MM-DD>.md`. Offline/static fallback when a
+   server is not wanted: `python3 scripts/bndc_update.py render .local/<YYYY-MM-DD> --draft
+   updates/<YYYY-MM-DD>.md`, then `open .local/<YYYY-MM-DD>/review.html`.
 4. Produce or fetch the visuals and stage the new ones to the public staging channel `#sub_test_1`:
    `python3 scripts/bndc_update.py stage <file> --caption "..."`. Staging talks straight to Discord's REST
    v10 API with the standard library — no bot checkout — and needs a bot token: set `DISCORD_BOT_TOKEN`, or
@@ -99,8 +102,8 @@ default when he has already decided what the post is about.
    python3 scripts/bndc_update.py validate updates/<YYYY-MM-DD>.md
    ```
 
-   Re-render after any change and `open .local/<YYYY-MM-DD>/review.html` at handoff so he opens the final
-   playable, editable page directly.
+   Re-run `serve` (or `render`) after any change so he opens the final playable, editable page directly —
+   under `serve` his edits are already in `updates/<YYYY-MM-DD>.md` as he types.
 
 **Path B — Pre-Prep Shortlist (Agent-led → Pom builds on top).** Use this when Peter has not decided yet.
 The agent leads first, then Peter builds.
@@ -109,9 +112,10 @@ The agent leads first, then Peter builds.
    window opens at the end of the latest posted `#updates` chain (falling back to 7 days), so it is always
    "since last time". It excludes `#introductions` and `#nsfw` unless you pass `--include-noisy`, and curates
    a **top 12–20 shortlist** — each item with a one-line `reason` — into `items.json` alongside the full feed.
-2. Open the playable shortlist page for him: `python3 scripts/bndc_update.py render .local/<YYYY-MM-DD>`
-   (self-contained, playable media, opening on the `Shortlist` tab), then
-   `open .local/<YYYY-MM-DD>/review.html`.
+2. Open the playable shortlist page for him: `python3 scripts/bndc_update.py serve .local/<YYYY-MM-DD>`
+   (playable media, opening on the `Shortlist` tab; the Draft Message Cards save straight into
+   `updates/<YYYY-MM-DD>.md`). `render` + `open .local/<YYYY-MM-DD>/review.html` gives the same page offline,
+   without live saving.
 3. Peter browses the shortlist and dictates his picks and commentary on top of it.
 4. Those picks flow into the **exact same** drafting core as Path A — steps 2 to 5 above: draft
    `updates/<YYYY-MM-DD>.md`, render early, produce/stage visuals, `refresh` + `validate`, and Copy 1…N.
@@ -131,12 +135,21 @@ Either way, the drafting core is identical: draft → render early → stage vis
 
 ### The review page (`review.html`)
 
-`review.html` runs locally over `file://` — no server, nothing uploaded. `Edit` writes your change to this
-browser's `localStorage` (it never leaves the machine) and `Copy message 1…N` copies your *edited* text
-straight to Discord. Use `Download YYYY-MM-DD.md` if you want to save your edits before posting; if you just
-post, next week's Step 0 (`close-last`) pulls the final posted text back into `updates/<date>.md` for you.
-Expired media shows an amber/red **Expired — run refresh-items** pill beside its caption link, so a dead
-player names its own fix.
+`python3 scripts/bndc_update.py serve .local/<YYYY-MM-DD>` is the primary way to open it: a small stdlib
+server on `127.0.0.1` (never `0.0.0.0`, nothing uploaded) renders the page from disk and writes every card
+edit straight back into `updates/<YYYY-MM-DD>.md` — atomically, and only inside the
+`<!-- messages:start/end -->` markers, so the Otto header and the `## Sources` table stay byte-identical. A
+pill in the draft bar reads `Live · edits save directly to updates/<YYYY-MM-DD>.md`, then `Saving…` and
+`Saved to … ✓` as you type (400 ms debounce; `Done`, `Reset` and `Reset edits` save at once, and a failed
+write turns it red). `Ctrl+C` stops it.
+
+Opened straight off disk (`scripts/review.py`, or `render` then `open review.html`), the same page runs over
+`file://` with no server: `Edit` writes your change to this browser's `localStorage` — keyed by the run *and*
+by the loaded draft's content hash, so re-rendering an updated record never resurrects stale edits — and
+`Copy message 1…N` copies your *edited* text straight to Discord. `Download YYYY-MM-DD.md` saves your edits
+in either mode; if you just post, next week's Step 0 (`close-last`) pulls the final posted text back into
+`updates/<date>.md` for you. Expired media shows an amber/red **Expired — run refresh-items** pill beside its
+caption link, so a dead player names its own fix.
 
 ### Visuals, staging and verification
 
@@ -158,7 +171,7 @@ player names its own fix.
 Done when: `close-last` has archived the previous post; `updates/<YYYY-MM-DD>.md` exists with its N messages
 between the markers and its `## Sources` table; `validate` passes (character limits, live URLs, privacy);
 every name is verified; the gitignored run folder `.local/<YYYY-MM-DD>/` holds the research, review and media
-scratch with no competing draft; `review.html` renders the Draft Message Cards with per-message Copy buttons
-and the playable shortlist; and any proposed [voice/pom-voice.md](../../voice/pom-voice.md) updates from the
-`close-last` diff are recorded. Peter posts it himself — the run ends at the rendered cards, never at a
-posted message.
+scratch with no competing draft; the review page (served live by `serve` and/or rendered to `review.html`)
+shows the Draft Message Cards with per-message Copy buttons and the playable shortlist; and any proposed
+[voice/pom-voice.md](../../voice/pom-voice.md) updates from the `close-last` diff are recorded. Peter posts
+it himself — the run ends at the reviewable cards, never at a posted message.

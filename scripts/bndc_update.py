@@ -18,6 +18,7 @@ stage          Upload a visual to the staging channel over the Discord REST API
 refresh        Renew Discord CDN URLs (``hivemind media``, or the Discord API).
 refresh-items  Renew expired media on a run folder's shortlist and re-render.
 render         Delegate to ``scripts/review.py``.
+serve          Serve the review page on 127.0.0.1 with live, disk-backed editing.
 validate       Enforce length, placeholder, mention, privacy and URL rules.
 fetch-x        Fetch X/Twitter metadata + media (fxtwitter/vxtwitter); optionally stage.
 creator-posts  List one creator's recent Discord posts with media and permalinks.
@@ -38,10 +39,12 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import http.server
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -49,10 +52,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPTS_DIR.parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
@@ -2578,6 +2583,184 @@ def cmd_validate(args) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# review server (`serve`) — live, disk-backed editing in the browser
+# --------------------------------------------------------------------------- #
+
+REVIEW_HOST = "127.0.0.1"  # loopback only: the page can rewrite a commit-tracked file
+REVIEW_PATH = "/api/draft"
+REVIEW_TOKEN_HEADER = "X-Review-Token"
+REVIEW_MAX_BYTES = 1_000_000  # a whole week's chain is a few KB; cap the body anyway
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` through a sibling temp file + ``os.replace``."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def save_messages_to_record(draft_path: Path, messages: list[str]) -> str:
+    """Rewrite only the ``<!-- messages:start/end -->`` block; return the new text.
+
+    The Otto header above the block and the ``## Sources`` table below it stay
+    byte-identical — :func:`replace_messages_block` slices around the markers.
+    """
+    original = draft_path.read_text(encoding="utf-8")
+    updated = replace_messages_block(original, messages)
+    write_text_atomic(draft_path, updated)
+    return updated
+
+
+def refresh_static_review(run_dir: Path, draft_path: Path | None) -> None:
+    """Best effort: keep ``<run_dir>/review.html`` fresh for a later ``file://`` open."""
+    if not run_dir.is_dir():
+        return
+    try:
+        review.render_review(
+            run_dir, out_path=run_dir / "review.html", draft_path=draft_path
+        )
+    except (OSError, ValueError):
+        pass
+
+
+class ReviewRequestHandler(http.server.BaseHTTPRequestHandler):
+    """``GET /`` renders the page from disk; ``POST /api/draft`` writes edits back.
+
+    ``run_dir``, ``draft_path`` and ``token`` are class attributes injected by
+    :func:`make_review_server` — one handler class per server, one nonce per run.
+    """
+
+    server_version = "BNDCReview/1.0"
+    run_dir: Path
+    draft_path: Path | None
+    token: str
+
+    def log_message(self, format, *args):  # noqa: A002 — stdlib signature
+        sys.stderr.write("review server: %s\n" % (format % args))
+
+    # -- responses ---------------------------------------------------------- #
+
+    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        self._send_bytes(
+            status,
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            "application/json; charset=utf-8",
+        )
+
+    def _send_text(self, status: int, message: str) -> None:
+        self._send_bytes(status, message.encode("utf-8"), "text/plain; charset=utf-8")
+
+    # -- routes ------------------------------------------------------------- #
+
+    def do_GET(self):  # noqa: N802 — stdlib naming
+        if urllib.parse.urlsplit(self.path).path in ("/", "/index.html", "/review.html"):
+            self._serve_page()
+            return
+        self._send_text(404, "not found\n")
+
+    def do_POST(self):  # noqa: N802 — stdlib naming
+        if urllib.parse.urlsplit(self.path).path == REVIEW_PATH:
+            self._save_draft()
+            return
+        self._send_text(404, "not found\n")
+
+    def _serve_page(self) -> None:
+        # Re-read the record on every request: the page is never a stale snapshot.
+        draft_path = self.draft_path
+        try:
+            if draft_path is None or not draft_path.is_file():
+                raise FileNotFoundError(f"no draft record at {draft_path}")
+            page = review.render_review_html(
+                self.run_dir,
+                draft_path=draft_path,
+                save_endpoint=REVIEW_PATH,
+                save_token=self.token,
+            )
+        except (OSError, ValueError) as exc:
+            self._send_text(500, f"render failed: {exc}\n")
+            return
+        self._send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _save_draft(self) -> None:
+        supplied = self.headers.get(REVIEW_TOKEN_HEADER, "")
+        if not self.token or not secrets.compare_digest(supplied, self.token):
+            self._send_json(403, {"ok": False, "error": "forbidden"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            self._send_json(411, {"ok": False, "error": "Content-Length required"})
+            return
+        if length < 0 or length > REVIEW_MAX_BYTES:
+            self._send_json(413, {"ok": False, "error": "body too large"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            messages = payload["messages"]
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+            self._send_json(
+                400, {"ok": False, "error": 'expected {"messages": ["...", "..."]}'}
+            )
+            return
+        if not isinstance(messages, list) or not messages or not all(
+            isinstance(message, str) and message.strip() for message in messages
+        ):
+            self._send_json(
+                400,
+                {"ok": False, "error": "messages must be a non-empty list of non-empty strings"},
+            )
+            return
+        if self.draft_path is None or not self.draft_path.is_file():
+            self._send_json(409, {"ok": False, "error": "draft record is missing"})
+            return
+        try:
+            save_messages_to_record(self.draft_path, messages)
+        except (OSError, ValueError) as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+        refresh_static_review(self.run_dir, self.draft_path)
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "path": review.relative_to_repo(self.draft_path),
+                "messages": len(messages),
+                "saved_at": iso_utc(datetime.now(timezone.utc)),
+            },
+        )
+
+
+def make_review_server(
+    run_dir, *, draft_path=None, port: int = 0, token: str | None = None
+) -> tuple[http.server.ThreadingHTTPServer, str, str, Path | None]:
+    """Bind a review server to ``127.0.0.1`` and return ``(httpd, url, token, draft)``.
+
+    ``port=0`` picks a free port. The returned nonce is the CSRF token every
+    ``POST /api/draft`` must carry; it is generated per run and never logged.
+    """
+    run_path = Path(run_dir).resolve()
+    resolved = resolve_draft_path(run_path, draft_path)
+    nonce = token or secrets.token_urlsafe(24)
+    handler = type(
+        "ReviewHandler",
+        (ReviewRequestHandler,),
+        {"run_dir": run_path, "draft_path": resolved, "token": nonce},
+    )
+    httpd = http.server.ThreadingHTTPServer((REVIEW_HOST, port), handler)
+    httpd.daemon_threads = True
+    url = f"http://{REVIEW_HOST}:{httpd.server_address[1]}/"
+    return httpd, url, nonce, resolved
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -2591,6 +2774,40 @@ def cmd_render(args) -> int:
         run_dir, out_path = target.parent, target.parent / f"{target.stem}.review.html"
     written = review.render_review(run_dir, out_path=out_path, draft_path=draft_path)
     print(f"wrote {written}")
+    return 0
+
+
+def cmd_serve(args) -> int:
+    target = Path(args.run_dir)
+    if target.is_file():
+        run_dir, draft = target.parent, target
+    elif target.is_dir():
+        run_dir, draft = target, getattr(args, "draft", None)
+    else:
+        print(f"no such run folder or draft record: {target}", file=sys.stderr)
+        return 2
+    draft_path = resolve_draft_path(run_dir, draft)
+    if draft_path is None:
+        print(
+            f"no draft record for {run_dir} (looked for {UPDATES_DIR}/<name>.md) — "
+            "pass --draft",
+            file=sys.stderr,
+        )
+        return 2
+    httpd, url, _token, _draft = make_review_server(run_dir, draft_path=draft_path, port=args.port)
+    print(
+        f"review server: {url} (editing {review.relative_to_repo(draft_path)} — "
+        "Ctrl+C to stop)",
+        flush=True,
+    )
+    if not args.no_open:
+        webbrowser.open(url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("review server: stopped", file=sys.stderr)
+    finally:
+        httpd.server_close()
     return 0
 
 
@@ -2732,6 +2949,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     render.add_argument("--draft", help="explicit draft markdown when run_dir is a folder")
     render.set_defaults(func=cmd_render)
+
+    serve = subparsers.add_parser(
+        "serve",
+        help="serve the review page on 127.0.0.1 with live, disk-backed editing",
+    )
+    serve.add_argument(
+        "run_dir", help="run folder (.local/<YYYY-MM-DD>), or a draft record"
+    )
+    serve.add_argument("--draft", help="explicit draft record when run_dir is a folder")
+    serve.add_argument(
+        "--port", type=int, default=0, help="port on 127.0.0.1 (default 0 = pick a free one)"
+    )
+    serve.add_argument("--no-open", action="store_true", help="do not open the browser")
+    serve.set_defaults(func=cmd_serve)
 
     validate = subparsers.add_parser("validate", help="check a draft before posting")
     validate.add_argument(

@@ -22,8 +22,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from html import unescape as html_unescape
 from pathlib import Path
@@ -1080,6 +1082,149 @@ class ReviewRenderTests(unittest.TestCase):
             + payload["draft"]["suffix"]
         )
         self.assertEqual(rebuilt, record)
+
+    def payload_of(self, html: str) -> dict:
+        return json.loads(
+            re.search(r"const RUN = (\{.*\});", html).group(1).replace("<\\/", "</")
+        )
+
+    def store_probe(self, html: str, seed: dict) -> dict:
+        """Run the page's inline script under node and report what ``store`` loaded."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        script = re.search(r"<script>\n(.*?)\n</script>", html, re.S).group(1)
+        harness = (
+            "const SEED = " + json.dumps(seed) + ";\n"
+            "globalThis.localStorage = {"
+            "getItem: (k) => (k in SEED ? SEED[k] : null), setItem: () => {}};\n"
+            "globalThis.document = {\n"
+            "  addEventListener() {},\n"
+            "  querySelectorAll() { return []; },\n"
+            "  getElementById() { return null; },\n"
+            "};\n"
+            + script
+            + "\nconst edit = store.edit(1);\n"
+            "console.log(JSON.stringify("
+            "{live: store.live, edit: edit === undefined ? null : edit, pick: store.pick(\"1\")}));\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "probe.js"
+            probe.write_text(harness, encoding="utf-8")
+            result = subprocess.run(
+                [node, str(probe)], capture_output=True, text=True, check=False
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def test_draft_hash_separates_messages_and_tracks_content(self):
+        digest = review.draft_hash(["one", "two"])
+        self.assertRegex(digest, r"^[0-9a-f]{8}$")
+        self.assertEqual(digest, review.draft_hash(["one", "two"]))
+        self.assertNotEqual(digest, review.draft_hash(["one", "two!"]))
+        # The NUL separator stops ["ab", "c"] and ["a", "bc"] colliding.
+        self.assertNotEqual(review.draft_hash(["ab", "c"]), review.draft_hash(["a", "bc"]))
+        self.assertEqual(review.draft_hash(None), review.draft_hash([]))
+
+    def test_run_payload_carries_the_draft_hash_and_the_live_endpoint(self):
+        record = (
+            "# Banodoco Update — 2026-12-18\n\n**Status:** draft\n\n"
+            "<!-- messages:start -->\nhello\n\n---\n\nbye\n<!-- messages:end -->\n"
+        )
+        static = self.html_for(draft=record)
+        payload = self.payload_of(static)
+        self.assertEqual(
+            payload["draft"]["hash"], review.draft_hash(payload["draft"]["messages"])
+        )
+        self.assertIsNone(payload["save_endpoint"])
+        self.assertIsNone(payload["save_token"])
+        self.assertNotIn('id="save-status"', static)
+
+        edited = record.replace("hello", "hello there")
+        self.assertNotEqual(
+            self.payload_of(self.html_for(draft=edited))["draft"]["hash"],
+            payload["draft"]["hash"],
+        )
+
+        live = review.render_review_html(
+            self.run_dir, draft_path=self.record, save_endpoint="/api/draft",
+            save_token="test-token",
+        )
+        live_payload = self.payload_of(live)
+        self.assertEqual(live_payload["save_endpoint"], "/api/draft")
+        self.assertEqual(live_payload["save_token"], "test-token")
+        self.assertIn('<span class="save-status" id="save-status" data-state="live">', live)
+        self.assertIn("Live · edits save directly to ", live)
+        self.assertIn("updates/2026-12-18.md", live)
+
+    def test_offline_edits_rehydrate_only_for_the_matching_draft_hash(self):
+        first = self.html_for(
+            draft="<!-- messages:start -->\nalpha\n<!-- messages:end -->\n"
+        )
+        second = self.html_for(
+            draft="<!-- messages:start -->\nalpha\n\n---\n\nbeta\n<!-- messages:end -->\n"
+        )
+        payload = self.payload_of(first)
+        run_key = payload["key"]
+        self.assertNotEqual(payload["draft"]["hash"], self.payload_of(second)["draft"]["hash"])
+        seed = {
+            f"bndc-review:{run_key}": json.dumps(
+                {"picks": {"1": 1}, "notes": {"1": "keep me"}}
+            ),
+            f"bndc-review-edits:{run_key}:{payload['draft']['hash']}": json.dumps(
+                {"1": "edit for this draft"}
+            ),
+            f"bndc-review-edits:{run_key}:deadbeef": json.dumps({"1": "edit for an older draft"}),
+        }
+
+        same = self.store_probe(first, seed)
+        self.assertFalse(same["live"])
+        self.assertEqual(same["edit"], "edit for this draft")
+        self.assertTrue(same["pick"])
+
+        # A re-rendered record hashes differently, so the older draft's edit is
+        # never resurrected — only the run-scoped picks and notes come back.
+        stale = self.store_probe(second, seed)
+        self.assertIsNone(stale["edit"])
+        self.assertTrue(stale["pick"])
+
+    def test_live_mode_ignores_localstorage_edits(self):
+        draft = "<!-- messages:start -->\nalpha\n<!-- messages:end -->\n"
+        live = review.render_review_html(
+            self.run_dir, draft_path=self.html_record(draft), save_endpoint="/api/draft",
+            save_token="test-token",
+        )
+        payload = self.payload_of(live)
+        key = f"bndc-review-edits:{payload['key']}:{payload['draft']['hash']}"
+        probe = self.store_probe(live, {key: json.dumps({"1": "stale from an older page"})})
+        self.assertTrue(probe["live"])
+        self.assertIsNone(probe["edit"])
+
+    def html_record(self, text: str) -> Path:
+        self.record.parent.mkdir(parents=True, exist_ok=True)
+        self.record.write_text(text, encoding="utf-8")
+        return self.record
+
+    def test_live_mode_inline_script_passes_node_check(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        live = review.render_review_html(
+            self.run_dir,
+            draft_path=self.html_record("<!-- messages:start -->\nalpha\n<!-- messages:end -->\n"),
+            save_endpoint="/api/draft",
+            save_token="test-token",
+        )
+        script = re.search(r"<script>\n(.*?)\n</script>", live, re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            script_file = Path(tmp) / "review.js"
+            script_file.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [node, "--check", str(script_file)], capture_output=True, text=True, check=False
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("saveDraft", script)
+        self.assertIn("X-Review-Token", script)
 
     def test_record_wrappers_are_empty_without_markers(self):
         self.assertEqual(review.record_wrappers("just a plain draft\n"), ("", ""))
@@ -2709,9 +2854,192 @@ class SourceHygieneTests(unittest.TestCase):
         text = bu.build_parser().format_help()
         for command in (
             "collect", "check-members", "close-last", "diff-last", "stage", "refresh",
-            "refresh-items", "fetch-x", "creator-posts", "render", "validate",
+            "refresh-items", "fetch-x", "creator-posts", "render", "serve", "validate",
         ):
             self.assertIn(command, text)
+
+
+# --------------------------------------------------------------------------- #
+# serve — live, disk-backed editing over loopback HTTP
+# --------------------------------------------------------------------------- #
+
+SERVE_RECORD = """# Banodoco Update — 2026-12-27
+
+**Channel:** bndc-updates
+**Formats:** showcase
+**Date:** 2026-12-27
+**Status:** draft
+
+<!-- messages:start -->
+First draft message.
+
+---
+
+Second draft message with <@123> and https://example.com/a
+<!-- messages:end -->
+
+## Sources
+
+| Msg | Creator | Source permalink / URL | Media |
+|---|---|---|---|
+| 1 | someone | https://example.com/a | `clip.mp4` |
+"""
+
+
+class ServeTests(unittest.TestCase):
+    """`bndc_update.py serve`: a real loopback server writing a real record."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.run_dir = self.root / ".local" / "2026-12-27"
+        self.run_dir.mkdir(parents=True)
+        self.record = self.root / "updates" / "2026-12-27.md"
+        self.record.parent.mkdir(parents=True)
+        self.record.write_text(SERVE_RECORD, encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    @contextlib.contextmanager
+    def running(self):
+        httpd, url, token, draft_path = bu.make_review_server(self.run_dir)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield httpd, url, token, draft_path
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=10)
+
+    def get(self, url: str) -> tuple[int, str, dict]:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            return response.status, response.read().decode("utf-8"), dict(response.headers)
+
+    def post(self, url: str, body, token=None, raw=False, path="api/draft") -> tuple[int, dict]:
+        data = body if raw else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(url + path, data=data, method="POST")
+        request.add_header("Content-Type", "application/json")
+        if token is not None:
+            request.add_header(bu.REVIEW_TOKEN_HEADER, token)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            payload = exc.read().decode("utf-8")
+            try:
+                return exc.code, json.loads(payload)
+            except ValueError:
+                return exc.code, {"raw": payload}
+
+    def test_binds_loopback_and_serves_the_live_page(self):
+        with self.running() as (httpd, url, token, draft_path):
+            self.assertEqual(httpd.server_address[0], "127.0.0.1")
+            self.assertTrue(url.startswith("http://127.0.0.1:"))
+            self.assertEqual(draft_path, self.record)
+            status, page, headers = self.get(url)
+        self.assertEqual(status, 200)
+        self.assertTrue(headers["Content-Type"].startswith("text/html; charset=utf-8"))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("Draft message cards", page)
+        self.assertIn("Live · edits save directly to ", page)
+        self.assertIn("updates/2026-12-27.md", page)
+        payload = json.loads(
+            re.search(r"const RUN = (\{.*\});", page).group(1).replace("<\\/", "</")
+        )
+        self.assertEqual(payload["save_endpoint"], "/api/draft")
+        self.assertEqual(payload["save_token"], token)
+        self.assertEqual(payload["draft"]["messages"][0], "First draft message.")
+        self.assertEqual(payload["draft"]["messages"][1], "Second draft message with <@123> and https://example.com/a")
+        self.assertEqual(payload["draft"]["hash"], review.draft_hash(payload["draft"]["messages"]))
+
+    def test_wrong_or_missing_token_is_forbidden_and_leaves_the_record_alone(self):
+        with self.running() as (_httpd, url, token, _draft):
+            self.assertNotEqual(token, "not-the-token")
+            for supplied in (None, "not-the-token"):
+                status, body = self.post(url, {"messages": ["hijacked"]}, token=supplied)
+                self.assertEqual(status, 403, supplied)
+                self.assertFalse(body["ok"])
+        self.assertEqual(self.record.read_text(encoding="utf-8"), SERVE_RECORD)
+
+    def test_valid_token_rewrites_only_the_messages_block_then_the_page_follows(self):
+        edited = ["Rewritten first message.", "Rewritten second with <@123>"]
+        with self.running() as (_httpd, url, token, _draft):
+            status, body = self.post(url, {"messages": edited}, token=token)
+            self.assertEqual(status, 200)
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["messages"], 2)
+            self.assertTrue(body["path"].endswith("updates/2026-12-27.md"), body["path"])
+            self.assertTrue(body["saved_at"].endswith("+00:00"), body["saved_at"])
+
+            on_disk = self.record.read_text(encoding="utf-8")
+            self.assertEqual(on_disk, bu.replace_messages_block(SERVE_RECORD, edited))
+            self.assertTrue(
+                on_disk.startswith(SERVE_RECORD.split("<!-- messages:start -->")[0])
+            )
+            self.assertIn("| 1 | someone | https://example.com/a | `clip.mp4` |", on_disk)
+            self.assertNotIn("First draft message.", on_disk)
+            self.assertFalse((self.record.parent / "2026-12-27.md.tmp").exists())
+
+            status, page, _headers = self.get(url)
+            self.assertEqual(status, 200)
+            self.assertIn("Rewritten first message.", page)
+            self.assertNotIn("First draft message.", page)
+
+        # The static file:// page next to the run folder is refreshed, edit included.
+        static = (self.run_dir / "review.html").read_text(encoding="utf-8")
+        self.assertIn("Rewritten first message.", static)
+        self.assertNotIn('id="save-status"', static)
+        self.assertIsNone(
+            json.loads(
+                re.search(r"const RUN = (\{.*\});", static).group(1).replace("<\\/", "</")
+            )["save_endpoint"]
+        )
+
+    def test_bad_bodies_are_rejected_without_touching_the_record(self):
+        with self.running() as (_httpd, url, token, _draft):
+            for payload in ({}, {"messages": []}, {"messages": "nope"}, {"messages": ["  "]},
+                            {"messages": [1]}, {"messages": None}):
+                status, body = self.post(url, payload, token=token)
+                self.assertEqual(status, 400, payload)
+                self.assertFalse(body["ok"])
+            status, _body = self.post(url, b"not json at all", token=token, raw=True)
+            self.assertEqual(status, 400)
+        self.assertEqual(self.record.read_text(encoding="utf-8"), SERVE_RECORD)
+
+    def test_unknown_paths_404(self):
+        with self.running() as (_httpd, url, token, _draft):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.get(url + "nope")
+            self.assertEqual(caught.exception.code, 404)
+            status, _body = self.post(url, {"messages": ["x"]}, token=token, path="nope")
+        self.assertEqual(status, 404)
+        self.assertEqual(self.record.read_text(encoding="utf-8"), SERVE_RECORD)
+
+    def test_serve_refuses_a_run_folder_without_a_record(self):
+        orphan = self.root / ".local" / "1999-01-01"
+        orphan.mkdir(parents=True)
+        code, _out, err = run_cli(["serve", str(orphan), "--no-open"])
+        self.assertEqual(code, 2)
+        self.assertIn("no draft record", err)
+
+    def test_serve_prints_the_ready_line_and_opens_the_browser_once(self):
+        opened: list[str] = []
+        with mock.patch.object(
+            bu.http.server.ThreadingHTTPServer, "serve_forever"
+        ), mock.patch.object(bu.webbrowser, "open", side_effect=opened.append):
+            code, out, _err = run_cli(["serve", str(self.run_dir)])
+            self.assertEqual(code, 0)
+            self.assertRegex(
+                out,
+                r"review server: http://127\.0\.0\.1:\d+/ "
+                r"\(editing .*updates/2026-12-27\.md — Ctrl\+C to stop\)",
+            )
+            self.assertEqual(sorted(opened), [out.split()[2]])
+            opened.clear()
+            self.assertEqual(run_cli(["serve", str(self.run_dir), "--no-open"])[0], 0)
+        self.assertEqual(opened, [])
 
 
 class CollectRefreshScopeTests(unittest.TestCase):

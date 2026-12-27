@@ -9,8 +9,11 @@ It renders up to two sections, each optional:
   exact character-count badge, rendered prose (mentions resolved to short names),
   inline playable media, and a one-click copy button.  Every card is editable in
   place: ``Edit``/``Done`` reveals the raw message, the count badge and preview
-  follow each keystroke, and the edits survive a reload through ``localStorage``.
-  The draft bar copies the edited messages, downloads the rebuilt
+  follow each keystroke, and the edit is saved — straight back into
+  ``updates/<date>.md`` when the page is served by ``bndc_update.py serve``,
+  otherwise to ``localStorage`` keyed by the loaded draft's content hash, so a
+  re-rendered record never inherits edits written against an older draft.  The
+  draft bar copies the edited messages, downloads the rebuilt
   ``updates/<date>.md`` (record header and ``## Sources`` intact), or resets them.
 * **Shortlist & candidates** — one card per item in ``items.json``, opening on the
   curated ``Shortlist`` filter, with filter pills, a channel dropdown, free-text
@@ -23,11 +26,13 @@ pre-prep, before drafting) or only the ``updates/`` record (Path A).
 
 Usage::
 
-    python3 scripts/review.py .local/2026-12-18
+    python3 scripts/review.py .local/2026-12-18                  # static page
+    python3 scripts/bndc_update.py serve .local/2026-12-18       # live editing
 """
 
 from __future__ import annotations
 
+import hashlib
 import html as _html
 import json
 import re
@@ -529,6 +534,29 @@ def load_draft(run_dir: Path, draft_path=None) -> dict | None:
     return draft
 
 
+def relative_to_repo(path) -> str:
+    """``updates/2026-12-27.md`` for a record inside the repo, else ``str(path)``."""
+    resolved = Path(path).resolve()
+    for base in (_REPO_ROOT, Path.cwd()):
+        try:
+            return str(resolved.relative_to(base))
+        except ValueError:
+            continue
+    return str(resolved)
+
+
+def draft_hash(messages: list[str] | None) -> str:
+    """Short (8 hex chars) SHA-256 of the loaded draft messages.
+
+    The page keys offline ``localStorage`` edits by this, so re-rendering an
+    updated ``updates/<date>.md`` can never rehydrate edits made against an older
+    draft.  Messages are joined with a NUL separator, so ``["ab", "c"]`` and
+    ``["a", "bc"]`` hash differently.
+    """
+    joined = "\x00".join(messages or [])
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:8]
+
+
 def _json_for_script(payload) -> str:
     """JSON that can neither close the ``<script>`` block nor break a JS string."""
     return (
@@ -742,6 +770,12 @@ textarea.msg-editor{width:100%;margin:0 0 12px;font:13px/1.55 var(--mono);white-
 .banner.warn{background:rgba(251,191,36,.1);border-color:rgba(251,191,36,.45)}
 .banner.expired{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.55)}
 .chip.star{color:var(--amber)}
+.save-status{font:12px var(--mono);padding:3px 9px;border-radius:999px;border:1px solid var(--line);
+  color:var(--muted);white-space:nowrap}
+.save-status[data-state="live"]{color:var(--accent);border-color:rgba(125,211,252,.45)}
+.save-status[data-state="saving"]{color:var(--amber);border-color:rgba(251,191,36,.45)}
+.save-status[data-state="saved"]{color:var(--ok);border-color:rgba(52,211,153,.45)}
+.save-status[data-state="error"]{color:var(--bad);border-color:rgba(251,113,133,.55)}
 </style>
 </head>
 <body>
@@ -758,13 +792,34 @@ textarea.msg-editor{width:100%;margin:0 0 12px;font:13px/1.55 var(--mono);white-
 const RUN = @@RUN_JSON@@;
 // id → short name: an inline edit keeps rendering <@454824938529095680> as @WAS.
 const MENTIONS = @@MENTIONS_JSON@@;
+/* Picks and notes are personal and outlive a re-render, so they stay under one key
+   per run. Message edits are content: they are keyed by the loaded draft's hash, so
+   re-rendering an updated updates/<date>.md can never rehydrate older edits. When the
+   page is served (`save_endpoint`), the record on disk is the source of truth instead
+   and nothing is read back from or written to localStorage. */
 const store = (() => {
-  const key = "bndc-review:" + RUN.key;
+  const live = !!RUN.save_endpoint;
+  const runKey = "bndc-review:" + RUN.key;
+  const draftKey = "bndc-review-edits:" + RUN.key + ":" + ((RUN.draft && RUN.draft.hash) || "none");
   let data = {picks: {}, notes: {}, edits: {}};
-  try { Object.assign(data, JSON.parse(localStorage.getItem(key) || "{}")); } catch (e) {}
-  data.picks = data.picks || {}; data.notes = data.notes || {}; data.edits = data.edits || {};
+  try {
+    const saved = JSON.parse(localStorage.getItem(runKey) || "{}");
+    data.picks = saved.picks || {}; data.notes = saved.notes || {};
+  } catch (e) {}
+  if (!live) {
+    try { data.edits = JSON.parse(localStorage.getItem(draftKey) || "{}") || {}; } catch (e) {}
+  }
   return {
-    save() { try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) {} },
+    live: live,
+    save() {
+      try {
+        localStorage.setItem(runKey, JSON.stringify({picks: data.picks, notes: data.notes}));
+      } catch (e) {}
+    },
+    saveEdits() {
+      if (live) return;
+      try { localStorage.setItem(draftKey, JSON.stringify(data.edits)); } catch (e) {}
+    },
     pick(id) { return !!data.picks[id]; },
     setPick(id, on) { if (on) data.picks[id] = 1; else delete data.picks[id]; this.save(); },
     note(id) { return data.notes[id] || ""; },
@@ -772,9 +827,9 @@ const store = (() => {
     edit(index) { return data.edits[index]; },
     setEdit(index, text) {
       if (typeof text === "string") data.edits[index] = text; else delete data.edits[index];
-      this.save();
+      this.saveEdits();
     },
-    clearEdits() { data.edits = {}; this.save(); },
+    clearEdits() { data.edits = {}; this.saveEdits(); },
     all() { return data; },
   };
 })();
@@ -986,6 +1041,53 @@ function editedMessages() {
   for (let i = 1; i <= total; i++) all.push(msgValue(i));
   return all;
 }
+/* --- live saving (serve mode) ------------------------------------------ */
+/* Served by `bndc_update.py serve`, updates/<date>.md on disk is the source of
+   truth: every edit POSTs back to the local server, which rewrites the record
+   atomically. Offline (file://) this stays completely inert. */
+
+let saveTimer = null;
+let saving = false;
+
+function setSaveStatus(state, text) {
+  const el = document.getElementById("save-status");
+  if (!el) return;
+  el.dataset.state = state;
+  el.textContent = text;
+}
+function queueSave() {
+  // Debounced: a burst of typing becomes one write.
+  if (!store.live) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveDraft, 400);
+}
+function flushSave() {
+  if (!store.live) return;
+  clearTimeout(saveTimer);
+  saveDraft();
+}
+async function saveDraft() {
+  if (!store.live) return;
+  if (saving) { queueSave(); return; }   // never drop a keystroke made mid-flight
+  saving = true;
+  setSaveStatus("saving", "Saving…");
+  try {
+    const response = await fetch(RUN.save_endpoint, {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Review-Token": RUN.save_token || ""},
+      body: JSON.stringify({messages: editedMessages()}),
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const result = await response.json();
+    setSaveStatus("saved", "Saved to " + (result.path || "the draft") + " ✓ "
+      + new Date().toLocaleTimeString());
+  } catch (e) {
+    setSaveStatus("error", "Save failed — is serve still running?");
+  } finally {
+    saving = false;
+  }
+}
+
 function draftFileText() {
   // Rebuild updates/<date>.md: Otto header, edited messages, then ## Sources.
   const draft = RUN.draft || {};
@@ -1079,15 +1181,21 @@ function boot() {
   });
   document.querySelectorAll("textarea.msg-editor").forEach((area) => {
     const index = Number(area.dataset.msgIndex);
-    const saved = store.edit(index);
-    // An edit made before a reload comes back verbatim; the server-rendered
-    // preview stays authoritative until the first keystroke either way.
+    // Offline only: an edit made before a reload comes back verbatim. Served by
+    // `serve`, the record on disk wins and the server-rendered text stands.
+    const saved = store.live ? null : store.edit(index);
     if (typeof saved === "string") area.value = saved;
-    area.addEventListener("input", () => refreshMessage(index));
+    area.addEventListener("input", () => { refreshMessage(index); queueSave(); });
     if (typeof saved === "string") refreshMessage(index); else syncMessageChrome(index);
   });
   document.querySelectorAll("button[data-edit]").forEach((btn) => {
-    btn.addEventListener("click", () => toggleEditor(Number(btn.dataset.edit)));
+    btn.addEventListener("click", () => {
+      const index = Number(btn.dataset.edit);
+      const editor = msgEditor(index);
+      const opening = editor ? editor.hidden : false;
+      toggleEditor(index);
+      if (!opening) flushSave();   // `Done` commits at once, no debounce
+    });
   });
   document.querySelectorAll("button[data-reset-msg]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1095,6 +1203,7 @@ function boot() {
       const area = msgEditor(index);
       if (area) area.value = msgOriginal(index);
       refreshMessage(index);
+      flushSave();
       toast("Reverted message " + index);
     });
   });
@@ -1118,6 +1227,7 @@ function boot() {
       area.value = msgOriginal(index);
       refreshMessage(index);
     });
+    flushSave();
     toast("Cleared edits");
   });
   const pills = Array.from(document.querySelectorAll(".pill"));
@@ -1179,7 +1289,13 @@ document.addEventListener("DOMContentLoaded", boot);
 """
 
 
-def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
+def build_html(
+    run_dir: Path,
+    items: dict | None,
+    draft: dict | None,
+    save_endpoint: str | None = None,
+    save_token: str | None = None,
+) -> str:
     nitro = False
     if draft and draft.get("frontmatter"):
         nitro = str(draft["frontmatter"].get("nitro", "")).lower() in {"1", "true", "yes"}
@@ -1192,6 +1308,13 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
         count = len(draft["messages"])
         filename = draft.get("filename") or "draft.md"
         subtitle.append(f"{count} draft message{'' if count == 1 else 's'}")
+        if save_endpoint:
+            # Serve mode: say plainly where an edit lands, so nobody hunts for it.
+            label = relative_to_repo(draft["source"]) if draft.get("source") else filename
+            bar_actions.append(
+                '<span class="save-status" id="save-status" data-state="live">'
+                f"Live · edits save directly to {esc(label)}</span>"
+            )
         bar_actions.append(
             '<button class="btn" type="button" id="copy-edited">Copy edited messages</button>'
             f'<button class="btn" type="button" id="download-md" data-filename="{esc(filename)}">'
@@ -1255,11 +1378,15 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
     run_payload = {
         "key": str(run_dir),
         "run_dir": str(run_dir),
+        # Absent for a static file:// build; set by `bndc_update.py serve`.
+        "save_endpoint": save_endpoint,
+        "save_token": save_token,
         "nitro": nitro,
         "mentions": mentions,
         "draft": {
             "messages": draft["messages"],
             "filename": draft.get("filename") or "draft.md",
+            "hash": draft_hash(draft["messages"]),
             "prefix": draft.get("prefix", ""),
             "suffix": draft.get("suffix", ""),
         }
@@ -1281,16 +1408,36 @@ def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
     )
 
 
-def render_review(run_dir, out_path=None, draft_path=None) -> Path:
+def render_review_html(
+    run_dir,
+    draft_path=None,
+    save_endpoint: str | None = None,
+    save_token: str | None = None,
+) -> str:
+    """The review page as a string, reading the run folder and record off disk.
+
+    ``save_endpoint``/``save_token`` are ``None`` for a static ``file://`` page;
+    a local server passes its ``/api/draft`` route and per-run nonce instead.
+    """
+    run_path = Path(run_dir)
+    items = load_items(run_path)
+    draft = load_draft(run_path, draft_path)
+    return build_html(
+        run_path, items, draft, save_endpoint=save_endpoint, save_token=save_token
+    )
+
+
+def render_review(run_dir, out_path=None, draft_path=None, *,
+                  save_endpoint: str | None = None, save_token: str | None = None) -> Path:
     """Render ``review.html`` for ``run_dir``; returns the written path.
 
     The draft comes from the committed ``updates/<run folder name>.md`` record
     (see :func:`default_draft_path`); ``draft_path`` overrides that lookup.
     """
     run_path = Path(run_dir)
-    items = load_items(run_path)
-    draft = load_draft(run_path, draft_path)
-    html = build_html(run_path, items, draft)
+    html = render_review_html(
+        run_path, draft_path=draft_path, save_endpoint=save_endpoint, save_token=save_token
+    )
     target = Path(out_path) if out_path else run_path / "review.html"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(html, encoding="utf-8")
@@ -1304,6 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     target = render_review(argv[0])
     print(f"wrote {target}")
+    print(f"  live editing: python3 scripts/bndc_update.py serve {argv[0]}")
     return 0
 
 
