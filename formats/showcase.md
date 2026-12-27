@@ -13,10 +13,12 @@ are metadata.
 - Open with `Hey @everyone, welcome to this week's update!` and lead with the strongest item.
 - Use natural transitions, not headings: "And this from <@USER_ID>…", "And RAMP by <@USER_ID> is really
   impressive.", "And speaking of Ingi, this from his X is just glorious:".
-- One item per message: a one-line reason it matters, then the media URL on its own line.
+- One strong message per creator by default: merge a creator's intro, best HD demo clip, and inline
+  `[on X](<…>)` / repo links into one tight message rather than splitting two clips from the same creator.
 - Mix media types freely — video next to image next to a link — and name the model or tool when it is the
   point ("Ideogram 4.6", "ACE Music V1 Flash", "MiniMax H3").
-- Close with a thanks and, when useful, a `**PS:**` / `PPS:` note pointing at something practical.
+- Close with a thanks and, when useful, a `PS:` / `PPS:` tail — either a practical note or a pure-vibes
+  standout clip saved for the very end so it does not interrupt the main arc.
 
 ## Voice
 

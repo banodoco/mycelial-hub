@@ -31,8 +31,8 @@ The tone is talking-to-friends, not announcing-to-an-audience.
 - A roundup threads items with "And …" transitions and no per-item heading.
 - Close plainly: "That's all for this week!", "Today's rants done!", "That's it for today's lazy post!".
 - Almost always end with a genuine, specific thanks — "As always, thanks to everyone who tests stuff, shares
-  stuff for others to use, and generally tries to push things forward!" — sometimes as a `**PS:**` / `PPS:`
-  tail that also points at something practical.
+  stuff for others to use, and generally tries to push things forward!" — sometimes followed by a `PS:` /
+  `PPS:` tail (either a practical note or one last pure-vibes standout clip).
 
 ## Punctuation and mechanics
 

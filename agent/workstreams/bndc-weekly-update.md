@@ -89,6 +89,8 @@ default when he has already decided what the post is about.
    (transcoding under `--max-mb` when needed) and uploads it, returning the fresh Discord CDN URL.
    Upload the untouched original first and prefer the highest-quality source — see the
    [Media quality rule](../../channels/bndc-updates.md#media-quality-rule) before accepting any downscaled copy.
+   If a picked tool or workflow post only has a static thumbnail or text, check its thread replies and any
+   linked GitHub `README` / `demo/` folder for a short before/after demo clip before drafting.
 5. `refresh` the staged message IDs and validate the draft, then hand Peter the rendered cards to
    **Copy 1…N** and post himself:
 
