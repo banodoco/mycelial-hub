@@ -55,8 +55,9 @@ Highest-quality original by default, transcoding only as a last resort:
 - Upload the **untouched original first**; let the automatic HTTP 413 step-down re-encode only when Discord
   actually refuses it.
 - When a clip lives on X, take the **highest-bitrate variant** (`fetch-x` picks the best MP4 automatically).
-- If a source is **below 720px on its short side or under 1.5 Mbps**, check the creator's newer posts/replies
-  or Discord shares for an HD/upscaled version before using it.
+- If a source is **below 720px on its short side or under 1.5 Mbps**, check for an HD/upscaled copy of the
+  **same** clip (e.g. a raw Discord upload); never silently substitute a different clip — present alternatives
+  for Peter to choose.
 - When the creator posted the same clip **both raw on Discord and re-encoded on X**, prefer the **raw Discord
   original** over the X re-encode.
 
