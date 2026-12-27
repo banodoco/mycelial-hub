@@ -1,0 +1,24 @@
+# Run artefacts: one folder per run, gitignored in full.
+.local/
+
+# Secrets never belong in a public repository.
+.env
+.env.*
+
+# Generated Otto output (skills, views, locks).
+.generated/
+
+# Python.
+__pycache__/
+*.pyc
+
+# macOS.
+.DS_Store
+
+# Media. Add an explicit `!` exception only when a specific file must be
+# committed; never commit media pulled from a run in bulk.
+*.mp4
+*.mov
+*.png
+*.jpg
+*.webp

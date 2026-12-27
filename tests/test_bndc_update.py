@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""Focused tests for scripts/bndc_update.py and scripts/review.py.
+
+No live network: every Hivemind-shaped input is a literal fixture and the
+privacy/length/expiry logic is exercised through pure functions.
+
+Run with::
+
+    python3 -m unittest tests/test_bndc_update.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import bndc_update as bu  # noqa: E402
+import review  # noqa: E402
+
+
+# --------------------------------------------------------------------------- #
+# short_name
+# --------------------------------------------------------------------------- #
+
+
+class ShortNameTests(unittest.TestCase):
+    def test_strips_trailing_parenthetical_tags(self):
+        cases = {
+            "VK (5080 128gb)": "VK",
+            "VRGameDevGirl84(RTX 5090)": "VRGameDevGirl84",
+            "The Shadow (NYC)": "The Shadow",
+            "MATLOWAI / aimatlow (4090) (Berlin)": "MATLOWAI / aimatlow",
+            "  VK   (5080   128gb) ": "VK",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(bu.short_name(raw), expected)
+
+    def test_plain_names_unchanged(self):
+        for name in ("pom", "VK", "The Shadow", "RuneX"):
+            self.assertEqual(bu.short_name(name), name)
+
+    def test_internal_parentheses_kept(self):
+        self.assertEqual(bu.short_name("VK (beta) alpha"), "VK (beta) alpha")
+
+    def test_empty_and_none(self):
+        self.assertIsNone(bu.short_name(None))
+        self.assertEqual(bu.short_name(""), "")
+
+    def test_review_alias_matches(self):
+        self.assertEqual(review.__name__, "review")
+
+
+# --------------------------------------------------------------------------- #
+# privacy matrix
+# --------------------------------------------------------------------------- #
+
+
+class PrivacyTests(unittest.TestCase):
+    def test_status_matrix(self):
+        cases = [
+            ({"include_in_updates": True, "allow_content_sharing": True}, "allowed"),
+            ({"include_in_updates": False, "allow_content_sharing": True}, "no_mention"),
+            ({"include_in_updates": True, "allow_content_sharing": False}, "no_share"),
+            ({"include_in_updates": False, "allow_content_sharing": False}, "no_share"),
+        ]
+        for row, expected in cases:
+            with self.subTest(row=row):
+                self.assertEqual(bu.privacy_status(row), expected)
+
+    def test_lookup_failure_is_unverified_never_opted_out(self):
+        self.assertEqual(bu.privacy_status(None), "unverified")
+        self.assertEqual(bu.privacy_status({}), "unverified")
+        self.assertEqual(bu.privacy_status({"username": "vkamv"}), "unverified")
+        self.assertEqual(
+            bu.privacy_status({"include_in_updates": None, "allow_content_sharing": True}),
+            "unverified",
+        )
+        self.assertEqual(
+            bu.privacy_status({"include_in_updates": True, "allow_content_sharing": None}),
+            "unverified",
+        )
+
+    def test_mention_rules(self):
+        self.assertEqual(bu.mention_for("allowed", 42), "<@42>")
+        self.assertEqual(bu.mention_for("no_mention", 42), "A community member")
+        self.assertIsNone(bu.mention_for("no_share", 42))
+        self.assertIsNone(bu.mention_for("unverified", 42))
+
+    def test_member_result_shapes(self):
+        allowed = bu.member_result(
+            "900000000000000100",
+            {
+                "member_id": 900000000000000100,
+                "username": "vkamv",
+                "global_name": "VK (5080 128gb)",
+                "server_nick": "VK (5080 128gb)",
+                "include_in_updates": True,
+                "allow_content_sharing": True,
+            },
+        )
+        self.assertEqual(allowed["status"], "allowed")
+        self.assertEqual(allowed["short_name"], "VK")
+        self.assertEqual(allowed["display_name"], "VK (5080 128gb)")
+        self.assertEqual(allowed["mention"], "<@900000000000000100>")
+
+        missing = bu.member_result("nobody", None)
+        self.assertEqual(missing["status"], "unverified")
+        self.assertIsNone(missing["mention"])
+        self.assertIsNone(missing["member_id"])
+
+        no_mention = bu.member_result(
+            "x", {"member_id": 7, "username": "quiet", "include_in_updates": False,
+                  "allow_content_sharing": True},
+        )
+        self.assertEqual(no_mention["status"], "no_mention")
+        self.assertEqual(no_mention["mention"], "A community member")
+
+    def test_find_member_numeric_then_text(self):
+        rows = [
+            {"member_id": 111, "username": "alpha", "global_name": "Alpha One", "server_nick": None},
+            {"member_id": 222, "username": "beta", "global_name": "Beta (5090)", "server_nick": "Beta (5090)"},
+        ]
+        self.assertEqual(bu.find_member("222", rows)["username"], "beta")
+        self.assertEqual(bu.find_member("Alpha One", rows)["member_id"], 111)
+        self.assertEqual(bu.find_member("beta", rows)["member_id"], 222)
+        self.assertEqual(bu.find_member("BETA", rows)["member_id"], 222)
+        self.assertEqual(bu.find_member("5090", rows)["member_id"], 222)
+        self.assertIsNone(bu.find_member("999", rows))
+        self.assertIsNone(bu.find_member("", rows))
+
+
+# --------------------------------------------------------------------------- #
+# draft parsing
+# --------------------------------------------------------------------------- #
+
+DRAFT_TEXT = """---
+title: BNDC Weekly Update — 2026-12-18
+window: 2026-12-11T00:00:00Z → 2026-12-18T23:59:59Z (UTC)
+nitro: false
+---
+
+Hey @everyone, welcome!
+
+Message one body.
+Second paragraph.
+
+---
+
+Message two <@123> with a link https://example.com/x
+
+---
+
+<!-- hidden note -->
+Message three.
+"""
+
+
+class DraftParsingTests(unittest.TestCase):
+    def test_frontmatter_stripped_and_messages_split(self):
+        parsed = review.parse_draft(DRAFT_TEXT)
+        self.assertEqual(parsed["frontmatter"]["title"], "BNDC Weekly Update — 2026-12-18")
+        self.assertEqual(parsed["frontmatter"]["nitro"], "false")
+        self.assertEqual(len(parsed["messages"]), 3)
+        self.assertTrue(parsed["messages"][0].startswith("Hey @everyone"))
+        self.assertIn("Message two", parsed["messages"][1])
+        self.assertIn("Message three", parsed["messages"][2])
+        self.assertFalse(parsed["body"].lstrip().startswith("---"))
+        for message in parsed["messages"]:
+            self.assertNotIn("\n---\n", message)
+            self.assertFalse(message.startswith("---"))
+
+    def test_no_frontmatter_passthrough(self):
+        parsed = review.parse_draft("Just one message.\n\nNo frontmatter here.")
+        self.assertEqual(parsed["frontmatter"], {})
+        self.assertEqual(parsed["messages"], ["Just one message.\n\nNo frontmatter here."])
+
+    def test_blank_segments_are_dropped(self):
+        parsed = review.parse_draft("one\n\n---\n\n---\n\ntwo\n")
+        self.assertEqual(parsed["messages"], ["one", "two"])
+
+    def test_crlf_normalised(self):
+        parsed = review.parse_draft("---\r\ntitle: t\r\n---\r\n\r\nhello\r\n\r\n---\r\n\r\nbye\r\n")
+        self.assertEqual(parsed["frontmatter"], {"title": "t"})
+        self.assertEqual(parsed["messages"], ["hello", "bye"])
+
+
+class ValidateTests(unittest.TestCase):
+    def test_length_limit_default_and_nitro(self):
+        report = bu.validate_draft(["x" * 2500])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["limit"], 2000)
+        self.assertTrue(any("2500" in error and "2000" in error for error in report["errors"]))
+
+        nitro = bu.validate_draft(["x" * 2500], nitro=True)
+        self.assertTrue(nitro["ok"], nitro["errors"])
+        self.assertEqual(nitro["limit"], 4000)
+
+        self.assertTrue(bu.validate_draft(["z" * 2000])["ok"])
+        self.assertTrue(bu.validate_draft(["z" * 4000], nitro=True)["ok"])
+        self.assertFalse(bu.validate_draft(["z" * 4001], nitro=True)["ok"])
+
+    def test_lengths_reported_per_message(self):
+        report = bu.validate_draft(["abc", "de"])
+        self.assertEqual([entry["length"] for entry in report["lengths"]], [3, 2])
+        self.assertEqual(report["message_count"], 2)
+
+    def test_placeholders_and_html_comments_block(self):
+        for token in ("[PICK: 12]", "[UPLOAD LOCAL VIDEO: /tmp/x.mp4]", "[MEDIA 34]", "<!-- trim me -->"):
+            with self.subTest(token=token):
+                report = bu.validate_draft([f"hello {token} world"])
+                self.assertFalse(report["ok"])
+                self.assertTrue(any("placeholder" in error for error in report["errors"]))
+
+    def test_repeat_mentions_detected_as_warning(self):
+        report = bu.validate_draft(["hey <@123> nice work", "again <@123>, and <@456> too"])
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["pings"]["123"], [1, 2])
+        self.assertEqual(report["pings"]["456"], [2])
+        self.assertTrue(any("<@123>" in warning for warning in report["warnings"]))
+        self.assertFalse(any("<@456>" in warning for warning in report["warnings"]))
+
+    def test_clean_draft_has_no_findings(self):
+        report = bu.validate_draft(["hello <@1>", "another message"])
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(report["errors"], [])
+
+
+# --------------------------------------------------------------------------- #
+# expiry decoding
+# --------------------------------------------------------------------------- #
+
+
+class ExpiryTests(unittest.TestCase):
+    def test_decode_ex_values(self):
+        self.assertEqual(bu.decode_ex("6b267b11"), "2026-12-19T12:39:45Z")
+        self.assertEqual(bu.decode_ex("6a70fb19"), "2026-08-03T20:33:29Z")
+        self.assertEqual(bu.decode_ex("00000000"), "1970-01-01T00:00:00Z")
+
+    def test_url_expiry(self):
+        url = "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=6b252991&hm=abc"
+        self.assertEqual(bu.url_expiry(url), "2026-12-19T12:39:45Z")
+        self.assertIsNone(bu.url_expiry("https://example.com/clip.mp4"))
+        self.assertIsNone(bu.url_expiry(""))
+
+    def test_review_module_agrees(self):
+        self.assertEqual(review.ex_to_iso("6b267b11"), bu.decode_ex("6b267b11"))
+        self.assertIsNone(review.ex_to_iso(None))
+        self.assertIsNone(review.ex_to_iso("not-hex"))
+        self.assertEqual(
+            review.url_expiry("https://cdn.discordapp.com/x.mp4?ex=6b1b17fc"),
+            "2026-12-10T21:22:04Z",
+        )
+
+    def test_media_kinds(self):
+        self.assertEqual(review.media_kind("https://cdn.discordapp.com/a/b.mp4?ex=1"), "video")
+        self.assertEqual(review.media_kind("https://media.discordapp.net/a/b.png?ex=1"), "image")
+        self.assertEqual(review.media_kind("https://github.com/x/y"), "link")
+
+
+# --------------------------------------------------------------------------- #
+# chain grouping
+# --------------------------------------------------------------------------- #
+
+
+class LastChainTests(unittest.TestCase):
+    def test_splits_on_gap_larger_than_two_hours(self):
+        rows = [
+            {"message_id": 5, "content": "e", "created_at": "2026-12-18T23:40:00+00:00"},
+            {"message_id": 4, "content": "d", "created_at": "2026-12-18T22:00:00+00:00"},
+            {"message_id": 3, "content": "c", "created_at": "2026-12-18T19:00:00+00:00"},
+            {"message_id": 2, "content": "b", "created_at": "2026-12-10T00:00:00+00:00"},
+        ]
+        chain = bu.last_chain(rows)
+        self.assertEqual([row["message_id"] for row in chain], [4, 5])
+
+    def test_empty(self):
+        self.assertEqual(bu.last_chain([]), [])
+
+    def test_single_message(self):
+        rows = [{"message_id": 1, "content": "a", "created_at": "2026-12-18T23:40:00Z"}]
+        self.assertEqual([row["message_id"] for row in bu.last_chain(rows)], [1])
+
+
+# --------------------------------------------------------------------------- #
+# item shaping
+# --------------------------------------------------------------------------- #
+
+
+class MakeItemTests(unittest.TestCase):
+    ROW = {
+        "message_id": 900000000000000001,
+        "channel_id": 900000000000000010,
+        "author_id": 900000000000000100,
+        "content": "clip <https://cdn.discordapp.com/attachments/1/2/x.mp4?ex=6b267b11&is=1&hm=a>",
+        "created_at": "2026-12-09T23:57:39+00:00",
+        "reaction_count": 13,
+        "attachments": [],
+    }
+
+    def test_item_carries_permalink_media_and_privacy(self):
+        member_map = {
+            "900000000000000100": {
+                "include_in_updates": True,
+                "allow_content_sharing": True,
+                "server_nick": "VK (5080 128gb)",
+                "username": "vkamv",
+            }
+        }
+        item = bu.make_item(self.ROW, member_map, {"900000000000000010": "minimax_h3_gens"},
+                            {"highlights"})
+        self.assertEqual(item["short_name"], "VK")
+        self.assertEqual(item["channel_name"], "minimax_h3_gens")
+        self.assertEqual(
+            item["permalink"],
+            "https://discord.com/channels/1076117621407223829/900000000000000010/900000000000000001",
+        )
+        self.assertEqual(item["media"][0]["kind"], "video")
+        self.assertEqual(item["privacy"]["status"], "allowed")
+        self.assertEqual(item["privacy"]["mention"], "<@900000000000000100>")
+        self.assertEqual(item["sources"], ["highlights"])
+
+    def test_missing_member_row_is_unverified(self):
+        item = bu.make_item(self.ROW, {}, {}, {"pom_reacted"})
+        self.assertEqual(item["privacy"]["status"], "unverified")
+        self.assertIsNone(item["privacy"]["mention"])
+        self.assertIsNone(item["privacy"]["include_in_updates"])
+
+    def test_attachments_are_added_to_media(self):
+        row = dict(self.ROW, content="no links here",
+                   attachments=[{"url": "https://cdn.discordapp.com/attachments/1/2/y.png?ex=6b267b11",
+                                 "filename": "y.png"}])
+        item = bu.make_item(row, {}, {}, set())
+        self.assertEqual([m["kind"] for m in item["media"]], ["image"])
+
+
+# --------------------------------------------------------------------------- #
+# review.py rendering
+# --------------------------------------------------------------------------- #
+
+ITEM_A = {
+    "id": "900000000000000001",
+    "message_id": 900000000000000001,
+    "channel_id": 900000000000000010,
+    "channel_name": "minimax_h3_gens",
+    "author_id": 900000000000000100,
+    "author_name": "VK (5080 128gb)",
+    "short_name": "VK",
+    "created_at": "2026-12-09T23:57:39+00:00",
+    "content": "A **great** clip\nhttps://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=6b252991&hm=x",
+    "permalink": "https://discord.com/channels/1076117621407223829/900000000000000010/900000000000000001",
+    "reaction_count": 13,
+    "media": [
+        {
+            "url": "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=6b252991&hm=x",
+            "kind": "video",
+        }
+    ],
+    "sources": ["pom_reacted", "highlights"],
+    "privacy": {
+        "status": "allowed",
+        "include_in_updates": True,
+        "allow_content_sharing": True,
+        "mention": "<@900000000000000100>",
+    },
+}
+
+ITEM_B = {
+    "id": "900000000000000002",
+    "message_id": 900000000000000002,
+    "channel_id": 900000000000000010,
+    "channel_name": "chatter",
+    "author_id": 900000000000000200,
+    "author_name": "Quiet One",
+    "short_name": "Quiet One",
+    "created_at": "2026-12-09T23:57:03+00:00",
+    "content": "an early sign of epic vibes",
+    "permalink": "https://discord.com/channels/1076117621407223829/900000000000000010/900000000000000002",
+    "reaction_count": 4,
+    "media": [],
+    "sources": ["daily_summaries"],
+    "privacy": {
+        "status": "no_mention",
+        "include_in_updates": False,
+        "allow_content_sharing": True,
+        "mention": "A community member",
+    },
+}
+
+
+def sample_items() -> dict:
+    """A fresh deep copy per call — tests mutate items and must not leak state."""
+    return copy.deepcopy(
+        {
+            "run_dir": "x",
+            "generated_at": "2026-12-27T00:00:00Z",
+            "window": {"since": "2026-12-11T00:00:00Z", "until": "2026-12-18T23:59:59Z"},
+            "counts": {"items": 2},
+            "warnings": [],
+            "items": [ITEM_A, ITEM_B],
+        }
+    )
+
+
+class ReviewRenderTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.run_dir = Path(self._tmp.name) / ".local" / "2026-12-18"
+        self.run_dir.mkdir(parents=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def html_for(self, draft: str | None = None, items: dict | None = None) -> str:
+        if draft is not None:
+            (self.run_dir / "draft.md").write_text(draft, encoding="utf-8")
+        if items is not None:
+            (self.run_dir / "items.json").write_text(
+                json.dumps(items, indent=2), encoding="utf-8"
+            )
+        target = review.render_review(self.run_dir)
+        self.assertTrue(target.is_file())
+        self.assertEqual(target, self.run_dir / "review.html")
+        return target.read_text(encoding="utf-8")
+
+    def test_shortlist_only(self):
+        html = self.html_for(items=sample_items())
+        self.assertIn("Shortlist &amp; candidates", html)
+        self.assertNotIn("Draft message cards", html)
+        self.assertIn('data-filter="pom_reacted"', html)
+        self.assertIn('data-filter="picked"', html)
+        self.assertIn("Export picks", html)
+        self.assertIn("badge allowed", html)
+        self.assertIn("badge no_mention", html)
+        self.assertIn("VK", html)
+        self.assertIn("<video controls", html)
+        self.assertIn('id="channel"', html)
+        self.assertIn("visible-count", html)
+
+    def test_draft_only(self):
+        draft = "---\ntitle: t\n---\n\nFirst message <@1> here.\n\n---\n\nSecond message\nhttps://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=1&hm=a\n"
+        html = self.html_for(draft=draft)
+        self.assertIn("Draft message cards", html)
+        self.assertNotIn("Shortlist &amp; candidates", html)
+        self.assertIn("Message 1 of 2", html)
+        self.assertIn("Message 2 of 2", html)
+        self.assertIn("Copy message 1", html)
+        self.assertIn("Copy all", html)
+        self.assertIn("<video controls", html)
+        self.assertEqual(html.count('class="btn copy"'), 2)
+
+    def test_combined_render(self):
+        draft = "one\n\n---\n\ntwo\n\n---\n\nthree\n"
+        html = self.html_for(draft=draft, items=sample_items())
+        self.assertIn("Draft message cards", html)
+        self.assertIn("Shortlist &amp; candidates", html)
+        self.assertIn("Message 3 of 3", html)
+        self.assertEqual(html.count('class="btn copy"'), 3)
+        self.assertIn('data-pick="900000000000000001"', html)
+        self.assertIn('data-note="900000000000000001"', html)
+        self.assertIn("bndc-review:", html)
+
+    def test_empty_run_dir(self):
+        html = self.html_for()
+        self.assertIn("Nothing to review yet", html)
+        self.assertNotIn('class="card item"', html)
+
+    def test_html_is_escaped(self):
+        draft = "look <script>alert(1)</script> and <b>bold</b>\n"
+        html = self.html_for(draft=draft)
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertIn("&lt;b&gt;bold&lt;/b&gt;", html)
+
+    def test_item_author_is_escaped(self):
+        items = sample_items()
+        items["items"][0]["short_name"] = "<img src=x onerror=alert(1)>"
+        items["items"][0]["content"] = "hi </script> there"
+        html = self.html_for(items=items)
+        self.assertNotIn("<img src=x onerror", html)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html)
+        self.assertNotIn("</script> there", html)
+
+    def test_char_count_badges(self):
+        draft = "a" * 1500 + "\n\n---\n\n" + "b" * 2500 + "\n\n---\n\n" + "c" * 4200 + "\n"
+        html = self.html_for(draft=draft)
+        self.assertIn('class="count ok"', html)
+        self.assertIn('class="count nitro"', html)
+        self.assertIn('class="count over"', html)
+        self.assertIn("1500 / 2000", html)
+        self.assertIn("4200 / 4000+", html)
+
+    def test_media_rendered_once_per_message(self):
+        draft = "hello\nhttps://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=6b267b11&is=1&hm=a\n"
+        html = self.html_for(draft=draft)
+        self.assertEqual(html.count("<video controls"), 1)
+        self.assertNotIn("&amp;amp;", html)
+
+    def test_attachment_media_rendered_out_of_band(self):
+        items = sample_items()
+        items["items"][0]["content"] = "no link in this text"
+        items["items"][0]["media"] = [
+            {"url": "https://cdn.discordapp.com/attachments/1/2/extra.mp4?ex=6b267b11", "kind": "video"}
+        ]
+        html = self.html_for(items=items)
+        self.assertEqual(html.count("<video controls"), 1)
+        self.assertIn("extra.mp4", html)
+        self.assertIn('preload="none"', html)
+
+    def test_prose_content_is_not_double_escaped(self):
+        items = sample_items()
+        items["items"][0]["content"] = "a & b < c > d"
+        html = self.html_for(items=items)
+        self.assertIn("a &amp; b &lt; c &gt; d", html)
+        self.assertNotIn("&amp;amp;", html)
+
+    def test_filter_pills_and_channels_present(self):
+        items = sample_items()
+        html = self.html_for(items=items)
+        for label in ("Live updates", "Daily summaries", "Highlights", "Picked"):
+            self.assertIn(label, html)
+        self.assertIn('<option value="minimax_h3_gens">', html)
+        self.assertIn('<option value="chatter">', html)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = bu.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_validate_passes_clean_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "draft.md").write_text(
+                "---\ntitle: t\n---\n\nHello <@123>, welcome!\n\n---\n\nSecond message.\n",
+                encoding="utf-8",
+            )
+            code, out, err = self.run_cli(["validate", str(run)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("validate: OK", out)
+            self.assertIn("messages: 2", out)
+
+    def test_validate_blocks_placeholder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "draft.md").write_text("Hello\n\n[PICK: something]\n", encoding="utf-8")
+            code, _, err = self.run_cli(["validate", str(run)])
+            self.assertEqual(code, 1)
+            self.assertIn("FAILED", err)
+            self.assertIn("placeholder", err)
+
+    def test_validate_nitro_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "draft.md").write_text("x" * 2500 + "\n", encoding="utf-8")
+            code, _, _ = self.run_cli(["validate", str(run)])
+            self.assertEqual(code, 1)
+            code, out, err = self.run_cli(["validate", str(run), "--nitro"])
+            self.assertEqual(code, 0, err)
+
+    def test_validate_missing_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self.run_cli(["validate", tmp])
+            self.assertEqual(code, 2)
+            self.assertIn("no draft.md", err)
+
+    def test_render_subcommand_writes_html(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "draft.md").write_text("hello\n", encoding="utf-8")
+            code, out, err = self.run_cli(["render", str(run)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("review.html", out)
+            self.assertTrue((run / "review.html").is_file())
+
+    def test_help_lists_every_subcommand(self):
+        parser = bu.build_parser()
+        text = parser.format_help()
+        for command in ("collect", "check-members", "diff-last", "stage", "refresh", "render", "validate"):
+            self.assertIn(command, text)
+
+    def test_no_embedded_secrets_or_personal_paths(self):
+        source = (SCRIPTS / "bndc_update.py").read_text(encoding="utf-8")
+        self.assertNotIn("sb_publishable_", source)
+        self.assertNotIn("supabase.co", source)
+        self.assertNotIn("/Users/peteromalley", source)
+        review_source = (SCRIPTS / "review.py").read_text(encoding="utf-8")
+        self.assertNotIn("/Users/peteromalley", review_source)
+        self.assertNotIn("sb_publishable_", review_source)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,39 @@
+name: Otto check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  otto-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Otto
+        run: |
+          set -euo pipefail
+          read -r tag commit < <(python - <<'PY'
+          import tomllib
+          pin = tomllib.load(open("otto.toml", "rb"))["otto"]
+          print(pin["tag"], pin["commit"])
+          PY
+          )
+          refs="$(git ls-remote https://github.com/banodoco/otto "refs/tags/$tag" "refs/tags/$tag^{}")"
+          actual="$(printf '%s\n' "$refs" | awk '/\^\{\}$/ {peeled=$1} {plain=$1} END {print peeled ? peeled : plain}')"
+          test "$actual" = "$commit"
+          python -m pip install "banodoco-otto @ git+https://github.com/banodoco/otto@$tag"
+          otto --version
+      - name: Build skills
+        run: otto skills build
+      - name: Verify repository
+        # Check actual records and generated outputs. No personal-data services or external actions.
+        run: otto check
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v

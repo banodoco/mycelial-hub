@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""review.py — deterministic, self-contained ``review.html`` for a BNDC update run.
+
+The generator is pure stdlib and side-effect free apart from writing one HTML file.
+It renders up to two sections, each optional:
+
+* **Draft message cards** — one card per Discord message found in ``draft.md``,
+  with an exact character-count badge, a rendered prose preview, inline playable
+  media, and a one-click copy button (plus *copy all*).
+* **Shortlist & candidates** — one card per item in ``items.json``, with filter
+  pills, a channel dropdown, free-text search, a pick toggle and a personal note
+  field.  Picks and notes persist in ``localStorage`` keyed by the run directory
+  and can be exported straight back to the agent as Markdown + JSON.
+
+Both files are optional: the page works with only ``items.json`` (Path B
+pre-prep, before drafting) or only ``draft.md`` (Path A, direct input).
+
+Usage::
+
+    python3 scripts/review.py .local/2026-12-18
+"""
+
+from __future__ import annotations
+
+import html as _html
+import json
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# --------------------------------------------------------------------------- #
+# text / media helpers
+# --------------------------------------------------------------------------- #
+
+MEDIA_URL_RE = re.compile(r"^https?://(?:cdn|media)\.discordapp\.(?:com|net)/\S+$")
+ANY_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+EX_RE = re.compile(r"[?&]ex=([0-9a-fA-F]+)")
+MENTION_RE = re.compile(r"<@!?(\d+)>")
+CHANNEL_REF_RE = re.compile(r"<#(\d+)>")
+TRAILING_JUNK = ".,;:!?)\"'"
+
+VIDEO_EXTS = {"mp4", "mov", "webm", "m4v", "mkv", "avi"}
+IMAGE_EXTS = {"png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "tiff"}
+AUDIO_EXTS = {"mp3", "ogg", "wav", "m4a", "flac"}
+
+
+def esc(value) -> str:
+    """HTML-escape ``value`` (``None`` becomes an empty string)."""
+    return _html.escape("" if value is None else str(value), quote=True)
+
+
+def trim_url(url: str) -> str:
+    return url.rstrip(TRAILING_JUNK)
+
+
+def url_path(url: str) -> str:
+    return url.split("?", 1)[0].split("&", 1)[0]
+
+
+def url_ext(url: str) -> str:
+    tail = url_path(url).rsplit("/", 1)[-1]
+    return tail.rsplit(".", 1)[-1].lower() if "." in tail else ""
+
+
+def media_kind(url: str) -> str:
+    """``"video"``, ``"image"``, ``"audio"`` or ``"link"``."""
+    ext = url_ext(url)
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    return "link"
+
+
+def is_media_url(url: str) -> bool:
+    return media_kind(url) != "link"
+
+
+def detect_media(content: str | None) -> list[dict]:
+    """Every Discord CDN media URL in ``content``, in order, de-duplicated."""
+    if not content:
+        return []
+    found: list[dict] = []
+    seen: set[str] = set()
+    for raw in ANY_URL_RE.findall(content):
+        url = trim_url(raw)
+        if url in seen:
+            continue
+        kind = media_kind(url)
+        if kind == "link" and not MEDIA_URL_RE.match(url):
+            continue
+        seen.add(url)
+        found.append({"url": url, "kind": "image" if kind == "link" else kind})
+    return found
+
+
+def ex_to_iso(ex_hex: str | int | None) -> str | None:
+    """Decode a Discord CDN ``ex=`` hex expiry into a UTC ISO-8601 string."""
+    if ex_hex is None:
+        return None
+    try:
+        stamp = int(str(ex_hex), 16)
+    except (TypeError, ValueError):
+        return None
+    return datetime.fromtimestamp(stamp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def url_expiry(url: str) -> str | None:
+    match = EX_RE.search(url or "")
+    return ex_to_iso(match.group(1)) if match else None
+
+
+# --------------------------------------------------------------------------- #
+# draft parsing (shared contract with bndc_update.py)
+# --------------------------------------------------------------------------- #
+
+
+def parse_frontmatter(text: str) -> tuple[dict, str]:
+    """Split optional leading ``---`` YAML frontmatter from the body.
+
+    Returns ``({}, text)`` when there is no frontmatter.  Values are parsed
+    with a deliberately tiny ``key: value`` reader — enough for the run
+    metadata blocks this workspace writes, and deterministic by construction.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            return _parse_kv("\n".join(lines[1:idx])), "\n".join(lines[idx + 1:])
+    return {}, text
+
+
+def _parse_kv(block: str) -> dict:
+    data: dict[str, str] = {}
+    for line in block.split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        data[key.strip()] = value.strip().strip('"').strip("'")
+    return data
+
+
+def split_messages(body: str) -> list[str]:
+    """Split a draft body into ordered messages on standalone ``---`` lines."""
+    messages: list[str] = []
+    current: list[str] = []
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.strip() == "---":
+            messages.append("\n".join(current).strip())
+            current = []
+        else:
+            current.append(line)
+    messages.append("\n".join(current).strip())
+    return [msg for msg in messages if msg]
+
+
+def parse_draft(text: str) -> dict:
+    """``{"frontmatter": {...}, "body": str, "messages": [str, ...]}``."""
+    frontmatter, body = parse_frontmatter(text)
+    return {"frontmatter": frontmatter, "body": body, "messages": split_messages(body)}
+
+
+# --------------------------------------------------------------------------- #
+# prose rendering
+# --------------------------------------------------------------------------- #
+
+
+def _md_plain(text: str) -> str:
+    out = esc(text)
+    out = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", out, flags=re.S)
+    out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
+    out = MENTION_RE.sub(
+        lambda m: f'<span class="mention" title="user id {m.group(1)}">@user</span>', out
+    )
+    out = CHANNEL_REF_RE.sub(lambda m: f'<span class="channel">#{m.group(1)}</span>', out)
+    return out
+
+
+def render_inline(text: str) -> str:
+    """Escape ``text`` and linkify bare URLs, preserving markdown emphasis."""
+    parts: list[str] = []
+    pos = 0
+    for match in ANY_URL_RE.finditer(text):
+        parts.append(_md_plain(text[pos:match.start()]))
+        url = trim_url(match.group(0))
+        display = re.sub(r"^https?://", "", url)
+        if len(display) > 76:
+            display = display[:73] + "…"
+        parts.append(
+            f'<a href="{esc(url)}" target="_blank" rel="noopener">{esc(display)}</a>'
+        )
+        pos = match.end()
+    parts.append(_md_plain(text[pos:]))
+    return "".join(parts)
+
+
+def media_embed(url: str, kind: str | None = None) -> str:
+    """A playable/lazy media element for a bare CDN URL."""
+    kind = kind or media_kind(url)
+    href = esc(url)
+    expiry = url_expiry(url)
+    meta = f'<span class="exp">expires {esc(expiry)}</span>' if expiry else ""
+    # preload="none": a 800-item shortlist must not fire a request per clip on load.
+    if kind == "video":
+        inner = f'<video controls preload="none" src="{href}"></video>'
+    elif kind == "audio":
+        inner = f'<audio controls preload="none" src="{href}"></audio>'
+    elif kind == "image":
+        inner = f'<img loading="lazy" src="{href}" alt="">'
+    else:
+        inner = f'<a href="{href}" target="_blank" rel="noopener">{esc(url)}</a>'
+    name = url_path(url).rsplit("/", 1)[-1]
+    return (
+        f'<figure class="media">{inner}<figcaption>'
+        f'<a href="{href}" target="_blank" rel="noopener">{esc(name)}</a> {meta}'
+        "</figcaption></figure>"
+    )
+
+
+def is_standalone_media(line: str) -> bool:
+    """True when the whole line is one media URL, so it renders as a player."""
+    stripped = line.strip()
+    return bool(ANY_URL_RE.fullmatch(stripped)) and is_media_url(trim_url(stripped))
+
+
+def standalone_media_urls(text: str | None) -> set[str]:
+    """Every media URL that ``render_text`` will turn into an inline player."""
+    if not text:
+        return set()
+    return {
+        trim_url(line.strip())
+        for line in text.replace("\r\n", "\n").split("\n")
+        if is_standalone_media(line)
+    }
+
+
+def render_text(text: str | None) -> str:
+    """Render message prose: paragraphs, inline links and inline media."""
+    if not text:
+        return ""
+    blocks: list[str] = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if not line.strip():
+            blocks.append('<div class="gap"></div>')
+            continue
+        if is_standalone_media(line):
+            blocks.append(media_embed(trim_url(line.strip())))
+            continue
+        blocks.append(f"<p>{render_inline(line)}</p>")
+    return "\n".join(blocks)
+
+
+def char_badge(count: int, nitro: bool = False) -> str:
+    """``(css_class, label)`` for a message character count."""
+    if count <= 2000:
+        return "ok", f"{count} / 2000"
+    if count <= 4000:
+        return ("nitro-ok" if nitro else "nitro"), f"{count} / 4000"
+    return "over", f"{count} / 4000+"
+
+
+# --------------------------------------------------------------------------- #
+# run loading
+# --------------------------------------------------------------------------- #
+
+
+def load_items(run_dir: Path) -> dict | None:
+    path = run_dir / "items.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def load_draft(run_dir: Path) -> dict | None:
+    path = run_dir / "draft.md"
+    if not path.is_file():
+        return None
+    try:
+        return parse_draft(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+
+
+def _json_for_script(payload) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True).replace("</", "<\\/")
+
+
+# --------------------------------------------------------------------------- #
+# fragments
+# --------------------------------------------------------------------------- #
+
+STATUS_LABEL = {
+    "allowed": "allowed",
+    "no_mention": "no mention",
+    "no_share": "no sharing",
+    "unverified": "unverified",
+}
+
+
+def draft_cards_html(messages: list[str], nitro: bool = False) -> str:
+    cards: list[str] = []
+    total = len(messages)
+    for index, message in enumerate(messages, 1):
+        cls, label = char_badge(len(message), nitro=nitro)
+        # render_text already turns standalone media lines into players, so a card
+        # never shows the same clip twice.
+        cards.append(
+            f"""<article class="card draft" id="msg-{index}">
+  <header class="card-head">
+    <div class="card-title">Message {index} of {total}</div>
+    <div class="card-tools">
+      <span class="count {cls}">{esc(label)} chars</span>
+      <button class="btn copy" type="button" data-copy="{index}">Copy message {index}</button>
+    </div>
+  </header>
+  <div class="prose" id="prose-{index}">{render_text(message)}</div>
+</article>"""
+        )
+    return "\n".join(cards)
+
+
+def item_cards_html(items: list[dict]) -> str:
+    cards: list[str] = []
+    for item in items:
+        mid = item.get("message_id") or item.get("id")
+        privacy = item.get("privacy") or {}
+        status = privacy.get("status", "unverified")
+        sources = " ".join(item.get("sources") or [])
+        content = item.get("content") or ""
+        author = item.get("short_name") or item.get("author_name") or "unknown"
+        channel = item.get("channel_name") or item.get("channel_id") or "?"
+        # Media on its own line already renders inline; everything else (attachments,
+        # links buried in a sentence) gets a player at the foot of the card.
+        inline = standalone_media_urls(content)
+        media_html = "".join(
+            media_embed(m["url"], m.get("kind"))
+            for m in (item.get("media") or [])
+            if m.get("url") and m["url"] not in inline
+        )
+        permalink = item.get("permalink") or ""
+        cards.append(
+            f"""<article class="card item" data-id="{esc(mid)}" data-status="{esc(status)}"
+  data-channel="{esc(channel)}" data-sources="{esc(sources)}"
+  data-search="{esc((str(author) + ' ' + str(channel) + ' ' + str(item.get('content') or '')).lower())}">
+  <header class="card-head">
+    <div class="card-title">
+      <span class="author">{esc(author)}</span>
+      <span class="badge {esc(status)}">{esc(STATUS_LABEL.get(status, status))}</span>
+    </div>
+    <div class="card-tools">
+      <span class="chip">{esc(channel)}</span>
+      <span class="chip">{esc(item.get("created_at", ""))}</span>
+      <button class="btn pick" type="button" data-pick="{esc(mid)}">Pick</button>
+    </div>
+  </header>
+  <div class="prose">{render_text(content)}</div>
+  {media_html}
+  <footer class="card-foot">
+    <a href="{esc(permalink)}" target="_blank" rel="noopener">open in Discord</a>
+    <span class="chip">id {esc(mid)}</span>
+    <span class="chip">reactions {esc(item.get("reaction_count", 0))}</span>
+    <span class="chip">{esc(sources)}</span>
+  </footer>
+  <textarea class="note" rows="2" placeholder="personal note for {esc(author)}…" data-note="{esc(mid)}"></textarea>
+</article>"""
+        )
+    return "\n".join(cards)
+
+
+# --------------------------------------------------------------------------- #
+# page
+# --------------------------------------------------------------------------- #
+
+PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@@TITLE@@</title>
+<style>
+:root{
+  --bg:#0f1115; --surface:#161922; --surface-2:#1c2029; --line:#262c38;
+  --text:#e8ebf2; --muted:#98a2b3; --accent:#7dd3fc;
+  --ok:#34d399; --amber:#fbbf24; --bad:#fb7185; --grey:#94a3b8;
+  --sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.62 var(--sans);
+  -webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+h1,h2{margin:0;font-weight:600;letter-spacing:-.01em}
+.topbar{position:sticky;top:0;z-index:20;background:rgba(15,17,21,.92);
+  backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.bar-in{max-width:1080px;margin:0 auto;padding:14px 20px;display:flex;gap:16px;
+  align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.bar-sub{margin:4px 0 0;color:var(--muted);font-size:12.5px;display:flex;gap:10px;flex-wrap:wrap}
+.bar-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.wrap{max-width:1080px;margin:0 auto;padding:24px 20px 80px}
+section{margin-top:32px}
+.sec-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+  border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:16px}
+.sec-head h2{font-size:16px}
+.sec-head .meta{color:var(--muted);font-size:12.5px}
+.controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+.pills{display:flex;gap:6px;flex-wrap:wrap}
+.pill{appearance:none;font:inherit;font-size:12.5px;padding:6px 12px;border-radius:999px;
+  border:1px solid var(--line);background:transparent;color:var(--muted);cursor:pointer}
+.pill[aria-pressed="true"]{background:var(--surface-2);color:var(--text);border-color:var(--accent)}
+input[type=search],select{font:inherit;font-size:13px;padding:7px 10px;border-radius:8px;
+  border:1px solid var(--line);background:var(--surface);color:var(--text)}
+.btn{appearance:none;font:inherit;font-size:12.5px;padding:6px 12px;border-radius:8px;
+  border:1px solid var(--line);background:var(--surface-2);color:var(--text);cursor:pointer}
+.btn:hover{border-color:var(--accent)}
+.btn.pick[aria-pressed="true"]{background:var(--ok);border-color:var(--ok);color:#08211a}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;
+  padding:16px 18px;margin-bottom:14px}
+.card.hidden{display:none}
+.card-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;
+  margin-bottom:10px}
+.card-title{font-weight:600;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.card-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.count{font:12px var(--mono);padding:3px 8px;border-radius:6px;border:1px solid var(--line)}
+.count.ok{color:var(--ok);border-color:rgba(52,211,153,.4)}
+.count.nitro{color:var(--amber);border-color:rgba(251,191,36,.4)}
+.count.nitro-ok{color:var(--ok);border-color:rgba(52,211,153,.4)}
+.count.over{color:var(--bad);border-color:rgba(251,113,133,.5)}
+.badge{font-size:11.5px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+.badge.allowed{color:var(--ok);border-color:rgba(52,211,153,.45)}
+.badge.no_mention{color:var(--amber);border-color:rgba(251,191,36,.45)}
+.badge.no_share{color:var(--bad);border-color:rgba(251,113,133,.45)}
+.badge.unverified{color:var(--grey)}
+.chip{font:11.5px var(--mono);color:var(--muted);background:var(--surface-2);
+  padding:2px 8px;border-radius:6px}
+.prose p{margin:0 0 8px}
+.prose .gap{height:6px}
+.prose code{font:13px var(--mono);background:var(--surface-2);padding:1px 5px;border-radius:5px}
+.mention{color:var(--accent);background:rgba(125,211,252,.12);padding:1px 5px;border-radius:5px}
+.channel{color:var(--accent);background:rgba(125,211,252,.08);padding:1px 5px;border-radius:5px}
+figure.media{margin:10px 0;padding:10px;background:var(--surface-2);border:1px solid var(--line);
+  border-radius:10px}
+figure.media video,figure.media img,figure.media audio{max-width:100%;border-radius:8px;display:block;
+  background:#0b0d11}
+figure.media video{width:100%;aspect-ratio:16/9;object-fit:contain}
+figure.media img{max-height:420px;object-fit:contain}
+figure.media audio{width:100%}
+figcaption{font:11.5px var(--mono);color:var(--muted);margin-top:6px;display:flex;gap:10px;flex-wrap:wrap}
+.exp{color:var(--amber)}
+.card-foot{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:12.5px}
+textarea.note{width:100%;margin-top:10px;font:13px/1.5 var(--sans);color:var(--text);
+  background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;resize:vertical}
+.empty{color:var(--muted);font-size:13.5px;padding:14px;border:1px dashed var(--line);border-radius:10px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);
+  background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:9px 16px;
+  font-size:13px;opacity:0;transition:.2s;pointer-events:none;z-index:50}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.count-pill{font-size:12.5px;color:var(--muted)}
+.count-pill b{color:var(--accent);font-weight:600}
+</style>
+</head>
+<body>
+<header class="topbar"><div class="bar-in">
+  <div>
+    <h1>@@TITLE@@</h1>
+    <p class="bar-sub">@@SUBTITLE@@</p>
+  </div>
+  <div class="bar-actions">@@BAR_ACTIONS@@</div>
+</div></header>
+<main class="wrap">@@BODY@@</main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+const RUN = @@RUN_JSON@@;
+const store = (() => {
+  const key = "bndc-review:" + RUN.key;
+  let data = {picks: {}, notes: {}};
+  try { Object.assign(data, JSON.parse(localStorage.getItem(key) || "{}")); } catch (e) {}
+  data.picks = data.picks || {}; data.notes = data.notes || {};
+  return {
+    save() { try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) {} },
+    pick(id) { return !!data.picks[id]; },
+    setPick(id, on) { if (on) data.picks[id] = 1; else delete data.picks[id]; this.save(); },
+    note(id) { return data.notes[id] || ""; },
+    setNote(id, text) { if (text) data.notes[id] = text; else delete data.notes[id]; this.save(); },
+    all() { return data; },
+  };
+})();
+
+function toast(message) {
+  const el = document.getElementById("toast");
+  el.textContent = message; el.classList.add("show");
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("show"), 1600);
+}
+
+async function copyText(text, message) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e2) {}
+    ta.remove();
+  }
+  toast(message || "Copied");
+}
+
+function markCopied(btn, label) {
+  const original = btn.textContent;
+  btn.textContent = label || "✓ copied";
+  btn.disabled = true;
+  setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 1200);
+}
+
+function draftBody(index) {
+  // The raw draft text is exactly what gets posted, so copy that verbatim.
+  const raw = RUN.draft && RUN.draft.messages ? RUN.draft.messages[index - 1] : null;
+  if (raw) return raw;
+  const node = document.getElementById("prose-" + index);
+  return node ? node.innerText.trim() : "";
+}
+
+function refreshCounts() {
+  const picked = Object.keys(store.all().picks).length;
+  const el = document.getElementById("picked-count");
+  if (el) el.innerHTML = "<b>" + picked + "</b> picked";
+}
+
+function applyFilters() {
+  const active = [...document.querySelectorAll(".pill[aria-pressed=true]")]
+    .map((p) => p.dataset.filter).filter((f) => f !== "all");
+  const q = (document.getElementById("q") || {}).value || "";
+  const channel = (document.getElementById("channel") || {}).value || "";
+  const term = q.trim().toLowerCase();
+  let visible = 0;
+  document.querySelectorAll(".card.item").forEach((card) => {
+    const okPill = active.length === 0 || active.every((f) => {
+      if (f === "picked") return store.pick(card.dataset.id);
+      if (f === "highlights") return card.dataset.sources.includes("highlights");
+      return card.dataset.sources.includes(f);
+    });
+    const okChannel = !channel || card.dataset.channel === channel;
+    const okSearch = !term || card.dataset.search.includes(term);
+    const show = okPill && okChannel && okSearch;
+    card.classList.toggle("hidden", !show);
+    if (show) visible += 1;
+  });
+  const counter = document.getElementById("visible-count");
+  if (counter) counter.textContent = visible;
+}
+
+function buildExport() {
+  const lines = ["### Picks — run " + RUN.run_dir, ""];
+  const payload = [];
+  const ids = Object.keys(store.all().picks).sort();
+  if (!ids.length) return "No picks yet.";
+  ids.forEach((id) => {
+    const note = store.note(id);
+    lines.push("- " + id + (note ? " — " + note : ""));
+    payload.push({message_id: id, note: note});
+  });
+  lines.push("", "```json", JSON.stringify(payload, null, 2), "```");
+  return lines.join("\\n");
+}
+
+function boot() {
+  document.querySelectorAll(".btn.copy").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      copyText(draftBody(btn.dataset.copy), "Copied message " + btn.dataset.copy);
+      markCopied(btn);
+    });
+  });
+  const copyAll = document.getElementById("copy-all");
+  if (copyAll) copyAll.addEventListener("click", () => {
+    const total = RUN.draft ? RUN.draft.messages.length : 0;
+    const all = [];
+    for (let i = 1; i <= total; i++) all.push(draftBody(i));
+    copyText(all.join("\\n\\n---\\n\\n"), "Copied all " + total + " messages");
+    markCopied(copyAll, "✓ copied all");
+  });
+  document.querySelectorAll(".pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      pill.setAttribute("aria-pressed", pill.getAttribute("aria-pressed") === "true" ? "false" : "true");
+      applyFilters();
+    });
+  });
+  ["q", "channel"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("input", applyFilters);
+  });
+  document.querySelectorAll(".btn.pick").forEach((btn) => {
+    const id = btn.dataset.pick;
+    const sync = () => btn.setAttribute("aria-pressed", store.pick(id) ? "true" : "false");
+    sync();
+    btn.addEventListener("click", () => {
+      store.setPick(id, !store.pick(id));
+      sync(); refreshCounts(); applyFilters();
+    });
+  });
+  document.querySelectorAll("textarea.note").forEach((area) => {
+    const id = area.dataset.note;
+    area.value = store.note(id);
+    area.addEventListener("input", () => store.setNote(id, area.value.trim()));
+  });
+  const exportBtn = document.getElementById("export-picks");
+  if (exportBtn) exportBtn.addEventListener("click", () => {
+    copyText(buildExport(), "Copied picks + notes");
+    markCopied(exportBtn, "✓ copied picks");
+  });
+  const reset = document.getElementById("reset-picks");
+  if (reset) reset.addEventListener("click", () => {
+    store.all().picks = {}; store.all().notes = {}; store.save();
+    document.querySelectorAll(".btn.pick").forEach((b) => b.setAttribute("aria-pressed", "false"));
+    document.querySelectorAll("textarea.note").forEach((a) => { a.value = ""; });
+    refreshCounts(); applyFilters(); toast("Cleared picks and notes");
+  });
+  refreshCounts();
+  applyFilters();
+}
+document.addEventListener("DOMContentLoaded", boot);
+</script>
+</body>
+</html>
+"""
+
+
+def build_html(run_dir: Path, items: dict | None, draft: dict | None) -> str:
+    nitro = False
+    if draft and draft.get("frontmatter"):
+        nitro = str(draft["frontmatter"].get("nitro", "")).lower() in {"1", "true", "yes"}
+    sections: list[str] = []
+    bar_actions: list[str] = []
+    subtitle: list[str] = [f"run dir <code>{esc(run_dir)}</code>"]
+
+    if draft and draft["messages"]:
+        count = len(draft["messages"])
+        subtitle.append(f"{count} draft message{'' if count == 1 else 's'}")
+        bar_actions += [
+            '<span class="count-pill" id="picked-count"></span>',
+            '<button class="btn" type="button" id="copy-all">Copy all</button>',
+        ]
+        sections.append(
+            '<section id="draft"><div class="sec-head"><h2>Draft message cards</h2>'
+            f'<span class="meta">{count} message{"s" if count != 1 else ""} · '
+            f'{"4000" if nitro else "2000"} char limit</span></div>'
+            + draft_cards_html(draft["messages"], nitro=nitro)
+            + "</section>"
+        )
+
+    if items and items.get("items"):
+        entries = items["items"]
+        channels = sorted({str(i.get("channel_name") or i.get("channel_id")) for i in entries})
+        subtitle.append(f"{len(entries)} shortlist items")
+        bar_actions += [
+            '<span class="count-pill" id="picked-count"></span>',
+            '<button class="btn" type="button" id="export-picks">Export picks</button>',
+            '<button class="btn" type="button" id="reset-picks">Reset</button>',
+        ]
+        pills = [
+            ("all", "All"),
+            ("pom_reacted", "Pom reacted"),
+            ("live_updates", "Live updates"),
+            ("daily_summaries", "Daily summaries"),
+            ("highlights", "Highlights"),
+            ("picked", "Picked"),
+        ]
+        pill_html = "".join(
+            f'<button class="pill" type="button" data-filter="{key}" '
+            f'aria-pressed="{"true" if key == "all" else "false"}">{label}</button>'
+            for key, label in pills
+        )
+        options = "".join(
+            f'<option value="{esc(ch)}">{esc(ch)}</option>' for ch in channels
+        )
+        sections.append(
+            '<section id="shortlist"><div class="sec-head"><h2>Shortlist &amp; candidates</h2>'
+            f'<span class="meta"><span id="visible-count">{len(entries)}</span> shown</span></div>'
+            '<div class="controls"><div class="pills">' + pill_html + "</div>"
+            '<input type="search" id="q" placeholder="search text, author, channel…">'
+            f'<select id="channel"><option value="">all channels</option>{options}</select>'
+            "</div>" + item_cards_html(entries) + "</section>"
+        )
+
+    if not sections:
+        sections.append(
+            '<div class="empty">Nothing to review yet — add <code>draft.md</code> '
+            "and/or <code>items.json</code> to this run folder and re-run "
+            "<code>scripts/review.py</code>.</div>"
+        )
+
+    run_payload = {
+        "key": str(run_dir),
+        "run_dir": str(run_dir),
+        "draft": {"messages": draft["messages"]} if draft else None,
+    }
+    title = "BNDC update review"
+    if items and items.get("window"):
+        window = items["window"]
+        title = f"BNDC update review — {window.get('since', '')[:10]} → {window.get('until', '')[:10]}"
+
+    return (
+        PAGE.replace("@@TITLE@@", esc(title))
+        .replace("@@SUBTITLE@@", " · ".join(subtitle))
+        .replace("@@BAR_ACTIONS@@", "".join(bar_actions))
+        .replace("@@BODY@@", "\n".join(sections))
+        .replace("@@RUN_JSON@@", _json_for_script(run_payload))
+    )
+
+
+def render_review(run_dir, out_path=None) -> Path:
+    """Render ``review.html`` for ``run_dir``; returns the written path."""
+    run_path = Path(run_dir)
+    items = load_items(run_path)
+    draft = load_draft(run_path)
+    html = build_html(run_path, items, draft)
+    target = Path(out_path) if out_path else run_path / "review.html"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(html, encoding="utf-8")
+    return target
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) != 1:
+        print("usage: review.py <run_dir>", file=sys.stderr)
+        return 2
+    target = render_review(argv[0])
+    print(f"wrote {target}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

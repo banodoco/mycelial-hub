@@ -1,0 +1,27 @@
+# Otto declaration schema version; the installed package version is separate.
+version = 1
+
+[otto]
+commit = "32ab218cae2584cdeb3cedc429fd05e97e5d5a02"
+tag = "v0.6.0"
+
+[workspace]
+name = "mycelial-hub"
+skill_namespace = "mycelial-hub-"
+
+# Two primitives only.
+#
+# A `channel` is *where* a post goes: one Discord destination with its audience,
+# limits and privacy rules. A `format` is *how* it reads: one reusable shape of
+# update that points at the channels it is written for. Nothing else is a record
+# here — workstreams live in prose under agent/, and voice lives under voice/.
+
+[kinds.channel]
+name = "channels"
+files = ["channels/*.md"]
+fields = { Channel = { type = "text", required = true }, Destination = { type = "text", required = true }, Audience = { type = "text", required = true }, Status = { type = "lifecycle", required = true, categories = { live = "active", paused = "waiting", retired = "done" } } }
+
+[kinds.format]
+name = "formats"
+files = ["formats/*.md"]
+fields = { Format = { type = "text", required = true }, Channels = { type = "ref", ref = "channel", many = true }, Summary = { type = "text", required = true } }

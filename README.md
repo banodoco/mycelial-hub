@@ -1,0 +1,79 @@
+# Mycelial Hub
+
+`mycelial-hub` is the **public** Mycelial / Banodoco community operations and comms workspace: the pinned
+Otto workspace that holds the update *formats*, the real *voice* exemplars and the tooling that drafts and
+validates the community update before Peter posts it. It is deliberately **not** `otto-hub`, the **private**
+fleet control plane that runs Otto workers, holds credentials and drives internal automation. Treat every
+file here as world-readable: no secrets, no `.env`, no personal data, no expiring media links.
+
+## What lives here
+
+The workspace is a two-primitive Otto spine plus the material a run needs:
+
+- [`channels/`](channels/bndc-updates.md) — one `channel` record per Discord destination: its IDs, audience,
+  character limits, sequence convention and privacy rules. Today: [#updates](channels/bndc-updates.md).
+- [`formats/`](formats/prose.md) — one `format` record per reusable shape of update, pointing at the channels
+  it is written for. Today: [prose](formats/prose.md) and [showcase](formats/showcase.md).
+- [`agent/`](agent/start.md) — the agent front door and the
+  [draft-a-weekly-update](agent/workstreams/bndc-weekly-update.md) workstream that spells out the two entry
+  paths and the drafting core.
+- [`voice/`](voice/pom-voice.md) — Peter's actual voice, plus verbatim [exemplars](voice/exemplars) of real
+  posted chains to calibrate against.
+- `scripts/` — the `bndc_update.py` toolkit (`collect`, `check-members`, `diff-last`, `stage`, `refresh`,
+  `render`, `validate`) and its tests. Every run writes only to `.local/<YYYY-MM-DD>/`, which is gitignored.
+
+## Quickstart
+
+One prerequisite: the read-only Hivemind CLI, which the tooling uses to read reactions and channel history.
+
+```sh
+# 1. Install hivemind (read-only access to the Banodoco guild mirror).
+#    Put the binary on your PATH as `hivemind`.
+which hivemind
+
+# 2. Verify Otto and the pinned workspace, then build its skills.
+otto --version          # expect otto 0.6.0
+otto skills build
+otto check
+```
+
+Then, from the workspace root:
+
+```sh
+# Pre-prep shortlist (Path B): Peter's reactions + a Hivemind sweep of
+# #live_updates, #daily_summaries, top-reacted posts and channel highlights.
+python3 scripts/bndc_update.py collect --days 7
+
+# Verify names and privacy before you write anyone's name down.
+python3 scripts/bndc_update.py check-members <id-or-name> --json
+
+# Calibrate against last week's real posts vs last week's draft.
+python3 scripts/bndc_update.py diff-last --limit 15
+
+# Render the self-contained review page (Draft Message Cards + shortlist).
+python3 scripts/review.py .local/<YYYY-MM-DD>
+#   or: python3 scripts/bndc_update.py render .local/<YYYY-MM-DD>
+
+# Stage a new visual to the public staging channel, then refresh + validate.
+python3 scripts/bndc_update.py stage <file> --caption "..."
+python3 scripts/bndc_update.py refresh <msg_id>
+python3 scripts/bndc_update.py validate .local/<YYYY-MM-DD> --check-urls --check-privacy
+```
+
+Optional environment variables (never committed): `BNDC_BOT_REPO` (path to the bot checkout used by `stage`),
+`BNDC_STAGING_CHANNEL_ID` (defaults to the public staging channel `#sub_test_1`), and
+`BNDC_IMAGE_GEN_SCRIPT` (an optional image-generation helper).
+
+## Governance
+
+This repository is public. Outside contributors are welcome to **nominate** stories and creators, **research**
+and verify them, and **improve** the formats, the voice notes and the tooling through pull requests.
+
+Peter (`pom`) is the **sole approver and poster**: every update goes out in his voice, and he is the only
+person who posts it. The tooling never auto-posts to `#updates` — or anywhere — and staging a visual to the
+public `#sub_test_1` channel is the furthest any automated step may go. Read the rules in
+[channels/bndc-updates.md](channels/bndc-updates.md) before you write a draft.
+
+## Licence
+
+[MIT](LICENSE) © 2026 Mycelial / Banodoco contributors.
