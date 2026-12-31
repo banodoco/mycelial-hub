@@ -7,8 +7,9 @@ It renders up to two sections, each optional:
 * **Draft message cards** — one card per Discord message in the committed
   ``updates/<YYYY-MM-DD>.md`` record, with a *Post before …* expiry banner, an
   exact character-count badge, rendered prose (mentions resolved to short names),
-  inline playable media, and a one-click copy button.  Every card is editable in
-  place: ``Edit``/``Done`` reveals the raw message, the count badge and preview
+  inline playable media, and separate copy buttons for prose and standalone
+  URLs. Each card stays together for editing, saving and export.
+  ``Edit``/``Done`` reveals the raw message, the count badge and preview
   follow each keystroke, and the edit is saved — straight back into
   ``updates/<date>.md`` when the page is served by ``bndc_update.py serve``,
   otherwise to ``localStorage`` keyed by the loaded draft's content hash, so a
@@ -49,6 +50,10 @@ UPDATES_DIRNAME = "updates"
 
 MEDIA_URL_RE = re.compile(r"^https?://(?:cdn|media)\.discordapp\.(?:com|net)/\S+$")
 DIRECT_MEDIA_HOST_RE = re.compile(r"^https?://(?:cdn|media)\.discordapp\.(?:com|net)/", re.I)
+VX_POST_RE = re.compile(
+    r"https?://(?:www\.)?vxtwitter\.com/([a-z0-9_]{1,20})/status(?:es)?/([0-9]{5,24})/?(?:[?#]\S*)?",
+    re.I,
+)
 ANY_URL_RE = re.compile(r"https?://[^\s<>\"']+")
 INLINE_LINK_RE = re.compile(
     r"\[(?P<angle_label>[^\]\n]+)\]\(\s*<(?P<angle_url>https?://[^>\s]+)>\s*\)"  # [label](<url>)
@@ -502,6 +507,26 @@ def load_items(run_dir: Path) -> dict | None:
         return None
 
 
+def cached_post_videos(run_dir: Path, messages: list[str]) -> dict[str, str]:
+    """Local video fallbacks for bare VX links in this draft only."""
+    media = run_dir / "media"
+    if not media.is_dir() or media.is_symlink():
+        return {}
+    found = {}
+    for message in messages:
+        for line in message.splitlines():
+            post = VX_POST_RE.fullmatch(line.strip())
+            if not post:
+                continue
+            status = post[2]
+            for name in (f"{status}_1.mp4", f"{status}_preview.mp4"):
+                clip = media / name
+                if clip.is_file() and not clip.is_symlink() and clip.stat().st_size:
+                    found[status] = f"media/{name}"
+                    break
+    return found
+
+
 def record_wrappers(text: str) -> tuple[str, str]:
     """``(prefix, suffix)`` around the ``<!-- messages:start/end -->`` block.
 
@@ -586,7 +611,7 @@ def draft_cards_html(
 
     Each card carries the hidden editor holding the *exact* message — escaped, so
     a message can never break out of the ``<textarea>`` — and every id the inline
-    script needs to keep the count badge, the preview and ``Copy message N`` in
+    script needs to keep the count badge, the preview and the copy buttons in
     step with what is typed.
     """
     cards: list[str] = []
@@ -605,7 +630,9 @@ def draft_cards_html(
       <span class="count {cls}" id="count-{index}">{esc(label)} chars</span>
       <button class="btn edit" type="button" data-edit="{index}" aria-pressed="false">Edit</button>
       <button class="btn reset" type="button" data-reset-msg="{index}" hidden>Reset</button>
-      <button class="btn copy" type="button" data-copy="{index}">Copy message {index}</button>
+      <div class="copy-actions" id="copies-{index}" role="group" aria-label="Copy message {index}">
+        <button class="btn copy" type="button" data-copy="{index}">Copy message {index}</button>
+      </div>
     </div>
   </header>
   <textarea class="msg-editor" id="editor-{index}" data-msg-index="{index}" rows="12"
@@ -721,6 +748,13 @@ input[type=search],select{font:inherit;font-size:13px;padding:7px 10px;border-ra
   margin-bottom:10px}
 .card-title{font-weight:600;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .card-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.copy-actions{display:flex;gap:6px;flex-wrap:wrap}
+.copy[data-step]{display:inline-flex;align-items:center;gap:7px;padding-left:8px}
+.copy[data-step]::before{content:attr(data-step);display:grid;place-items:center;
+  width:18px;height:18px;border-radius:50%;font:600 11px var(--sans);
+  color:var(--accent);background:rgba(125,211,252,.12)}
+.copy[data-step].copied::before{content:"✓";background:var(--ok);color:#08211a}
+.prose a,.media figcaption{overflow-wrap:anywhere}
 .count{font:12px var(--mono);padding:3px 8px;border-radius:6px;border:1px solid var(--line)}
 .count.ok{color:var(--ok);border-color:rgba(52,211,153,.4)}
 .count.nitro{color:var(--amber);border-color:rgba(251,191,36,.4)}
@@ -746,6 +780,7 @@ figure.media{margin:10px 0;padding:10px;background:var(--surface-2);border:1px s
 figure.media video,figure.media img,figure.media audio{max-width:100%;border-radius:8px;display:block;
   background:#0b0d11}
 figure.media video{width:100%;aspect-ratio:16/9;object-fit:contain}
+figure.media.post video{aspect-ratio:auto;max-height:65vh;min-height:180px}
 figure.media img{max-height:420px;object-fit:contain}
 figure.media audio{width:100%}
 figcaption{font:11.5px var(--mono);color:var(--muted);margin-top:6px;display:flex;gap:10px;flex-wrap:wrap}
@@ -771,11 +806,20 @@ textarea.msg-editor{width:100%;margin:0 0 12px;font:13px/1.55 var(--mono);white-
 .banner.expired{background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.55)}
 .chip.star{color:var(--amber)}
 .save-status{font:12px var(--mono);padding:3px 9px;border-radius:999px;border:1px solid var(--line);
-  color:var(--muted);white-space:nowrap}
+  color:var(--muted);overflow-wrap:anywhere}
 .save-status[data-state="live"]{color:var(--accent);border-color:rgba(125,211,252,.45)}
 .save-status[data-state="saving"]{color:var(--amber);border-color:rgba(251,191,36,.45)}
 .save-status[data-state="saved"]{color:var(--ok);border-color:rgba(52,211,153,.45)}
 .save-status[data-state="error"]{color:var(--bad);border-color:rgba(251,113,133,.55)}
+@media(max-width:680px){
+  .topbar{position:static}
+  .bar-in,.wrap{padding-inline:12px}
+  .bar-sub,.bar-actions{overflow-wrap:anywhere}
+  .save-status{border-radius:8px}
+  .card{padding:14px}
+  .card-tools,.copy-actions{width:100%}
+  .copy-actions .btn{flex:1;justify-content:center;min-height:40px}
+}
 </style>
 </head>
 <body>
@@ -840,16 +884,25 @@ function toast(message) {
   clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("show"), 1600);
 }
 
-async function copyText(text, message) {
+async function copyText(text, message, btn, label) {
   try {
     await navigator.clipboard.writeText(text);
   } catch (e) {
     const ta = document.createElement("textarea");
+    ta.style.position = "fixed";
+    ta.style.left = "-10000px";
     ta.value = text; document.body.appendChild(ta); ta.select();
-    try { document.execCommand("copy"); } catch (e2) {}
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch (e2) {}
     ta.remove();
+    if (!copied) {
+      toast("Copy failed. Select the text in Edit and copy it manually.");
+      return;
+    }
   }
   toast(message || "Copied");
+  if (btn.dataset.step) btn.classList.add("copied");
+  else markCopied(btn, label);
 }
 
 function markCopied(btn, label) {
@@ -968,10 +1021,14 @@ function mediaEmbed(url, eagerPreview) {
   return '<figure class="media">' + inner + '<figcaption><a href="' + href +
     '" target="_blank" rel="noopener">' + esc(name) + "</a> " + meta + "</figcaption></figure>";
 }
-function isStandaloneMedia(line) {
+function standaloneUrl(line) {
   const stripped = line.trim();
   const match = stripped.match(ANY_URL_RE);
-  return !!match && match[0] === stripped && mediaKind(trimUrl(stripped)) !== "link";
+  return match && match[0] === stripped ? stripped : "";
+}
+function isStandaloneMedia(line) {
+  const url = standaloneUrl(line);
+  return !!url && mediaKind(trimUrl(url)) !== "link";
 }
 function renderText(text, eagerPreview) {
   if (!text) return "";
@@ -980,6 +1037,60 @@ function renderText(text, eagerPreview) {
     if (isStandaloneMedia(line)) return mediaEmbed(trimUrl(line.trim()), eagerPreview);
     return "<p>" + renderInline(line) + "</p>";
   }).join("\\n");
+}
+
+// Enhance a bare post link in the preview only. The anchor, editor and clipboard
+// all keep the author's original URL, even while the player uses a cached file.
+const VX_POST_RE = new RegExp(@@VX_PATTERN@@, "i");
+const postVideos = new Map();
+function postVideoUrl(handle, id) {
+  if (!postVideos.has(id)) {
+    const request = fetch("https://api.vxtwitter.com/" + handle + "/status/" + id, {
+      credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(7000)
+    }).then(response => response.ok ? response.json() : null).then(post => {
+      if (!post || String(post.tweetID) !== id) return null;
+      const video = (post.media_extended || []).find(item =>
+        item.type === "video" && /^https:\\/\\/video\\.twimg\\.com\\//i.test(item.url));
+      return video ? video.url : null;
+    }).catch(() => null);
+    postVideos.set(id, request);
+  }
+  return postVideos.get(id);
+}
+async function showPostVideo(anchor, handle, id) {
+  const cached = RUN.post_videos[id];
+  const remote = await postVideoUrl(handle, id);
+  if (!anchor.isConnected || (!remote && !cached)) return;
+  const figure = document.createElement("figure");
+  figure.className = "media post";
+  const caption = document.createElement("figcaption");
+  const player = document.createElement("video");
+  player.controls = player.playsInline = true;
+  player.preload = "metadata";
+  player.setAttribute("aria-label", "Video by " + handle);
+  anchor.parentElement.replaceWith(figure);
+  caption.append(anchor);
+  figure.append(player, caption);
+  function useCache() {
+    player.onerror = () => player.remove();
+    player.src = previewVideoSrc(cached);
+    caption.append(cached.endsWith("_preview.mp4") ? "Silent preview" : "Local video");
+  }
+  if (remote) {
+    player.onerror = cached ? useCache : () => player.remove();
+    player.src = previewVideoSrc(remote);
+  } else useCache();
+}
+function previewPosts(index) {
+  const prose = document.getElementById("prose-" + index);
+  for (const link of prose.querySelectorAll("p > a:only-child")) {
+    const url = link.getAttribute("href");
+    const match = VX_POST_RE.exec(url);
+    if (match && link.parentElement.textContent.trim() === link.textContent &&
+        msgValue(index).split("\\n").some(line => line.trim() === url)) {
+      showPostVideo(link, match[1], match[2]);
+    }
+  }
 }
 
 function charBadge(count, nitro) {
@@ -1000,8 +1111,50 @@ function msgValue(index) {
   const editor = msgEditor(index);
   return editor ? editor.value : msgOriginal(index);
 }
+// Split only for the clipboard. A bare URL gets its own paste, in source order.
+// Read the raw lines so mentions, Markdown and signed query strings survive.
+function copyParts(value) {
+  const parts = [];
+  let lines = [];
+  function flush() {
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    if (lines.length) parts.push({kind: "text", value: lines.join("\\n")});
+    lines = [];
+  }
+  for (const line of value.split(/\\r?\\n/)) {
+    const url = standaloneUrl(line);
+    if (url) {
+      flush();
+      parts.push({kind: "URL", value: url});
+    } else if (lines.length || line.trim()) {
+      lines.push(line);
+    }
+  }
+  flush();
+  return parts;
+}
+function syncCopyButtons(index, value) {
+  const group = document.getElementById("copies-" + index);
+  const parts = copyParts(value);
+  const split = parts.length > 1;
+  const actions = split ? parts : [{kind: "message", value}];
+  group.replaceChildren(...actions.map((part, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn copy";
+    btn.dataset.copy = index;
+    btn.disabled = !part.value.trim();
+    if (split) btn.dataset.step = i + 1;
+    btn.textContent = split ? "Copy " + part.kind : "Copy message " + index;
+    const label = "Message " + index + (split ? " · " + part.kind + " " + (i + 1) + " of " + parts.length : "");
+    btn.title = label;
+    btn.addEventListener("click", () => copyText(part.value, "Copied · " + label, btn));
+    return btn;
+  }));
+}
 function syncMessageChrome(index) {
   const value = msgValue(index);
+  syncCopyButtons(index, value);
   const edited = value !== msgOriginal(index);
   const badge = document.getElementById("count-" + index);
   if (badge) {
@@ -1019,7 +1172,11 @@ function refreshMessage(index) {
   const edited = syncMessageChrome(index);
   store.setEdit(index, edited ? msgValue(index) : null);
   const prose = document.getElementById("prose-" + index);
-  if (prose) prose.innerHTML = renderText(msgValue(index), true);
+  if (prose) {
+    prose.innerHTML = renderText(msgValue(index), true);
+    clearTimeout(prose._preview);
+    prose._preview = setTimeout(() => previewPosts(index), 350);
+  }
 }
 function toggleEditor(index) {
   const editor = msgEditor(index);
@@ -1173,12 +1330,6 @@ function buildExport() {
 }
 
 function boot() {
-  document.querySelectorAll(".btn.copy").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      copyText(msgValue(btn.dataset.copy), "Copied message " + btn.dataset.copy);
-      markCopied(btn);
-    });
-  });
   document.querySelectorAll("textarea.msg-editor").forEach((area) => {
     const index = Number(area.dataset.msgIndex);
     // Offline only: an edit made before a reload comes back verbatim. Served by
@@ -1186,7 +1337,8 @@ function boot() {
     const saved = store.live ? null : store.edit(index);
     if (typeof saved === "string") area.value = saved;
     area.addEventListener("input", () => { refreshMessage(index); queueSave(); });
-    if (typeof saved === "string") refreshMessage(index); else syncMessageChrome(index);
+    if (typeof saved === "string") refreshMessage(index);
+    else { syncMessageChrome(index); previewPosts(index); }
   });
   document.querySelectorAll("button[data-edit]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1210,8 +1362,7 @@ function boot() {
   const copyEdited = document.getElementById("copy-edited");
   if (copyEdited) copyEdited.addEventListener("click", () => {
     const all = editedMessages();
-    copyText(all.join("\\n\\n---\\n\\n"), "Copied " + all.length + " messages");
-    markCopied(copyEdited, "✓ copied");
+    copyText(all.join("\\n\\n---\\n\\n"), "Copied " + all.length + " messages", copyEdited);
   });
   const download = document.getElementById("download-md");
   if (download) download.addEventListener("click", () => {
@@ -1268,8 +1419,7 @@ function boot() {
   });
   const exportBtn = document.getElementById("export-picks");
   if (exportBtn) exportBtn.addEventListener("click", () => {
-    copyText(buildExport(), "Copied picks + notes");
-    markCopied(exportBtn, "✓ copied picks");
+    copyText(buildExport(), "Copied picks + notes", exportBtn, "✓ copied picks");
   });
   const reset = document.getElementById("reset-picks");
   if (reset) reset.addEventListener("click", () => {
@@ -1381,6 +1531,7 @@ def build_html(
         # Absent for a static file:// build; set by `bndc_update.py serve`.
         "save_endpoint": save_endpoint,
         "save_token": save_token,
+        "post_videos": cached_post_videos(run_dir, draft["messages"]) if draft else {},
         "nitro": nitro,
         "mentions": mentions,
         "draft": {
@@ -1402,6 +1553,7 @@ def build_html(
         PAGE.replace("@@TITLE@@", esc(title))
         .replace("@@SUBTITLE@@", " · ".join(subtitle))
         .replace("@@BAR_ACTIONS@@", "".join(bar_actions))
+        .replace("@@VX_PATTERN@@", _json_for_script(f"^{VX_POST_RE.pattern}$"))
         .replace("@@BODY@@", "\n".join(sections))
         .replace("@@RUN_JSON@@", _json_for_script(run_payload))
         .replace("@@MENTIONS_JSON@@", _json_for_script(mentions))

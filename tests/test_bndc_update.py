@@ -1049,6 +1049,49 @@ class ReviewRenderTests(unittest.TestCase):
         self.assertIn("&lt;@900000000000000100&gt;", html)
         self.assertNotIn("<b>x</b>", html)
 
+    def test_copy_steps_use_the_current_raw_editor_value(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        page = self.html_for(draft="Original")
+        self.assertIn('id="copies-1"', review_markup(page))
+        script = re.search(r"<script>\n(.*?)\n</script>", page, re.S).group(1)
+        # Drive the actual button listeners, including a change and a reset.
+        harness = r"""
+const assert = require("node:assert/strict");
+let buttons, copied;
+globalThis.document = {
+  addEventListener() {},
+  getElementById() { return {replaceChildren(...args) { buttons = args; }}; },
+  createElement() { return {dataset: {}, addEventListener(type, cb) { this.click = cb; }}; }
+};
+"""
+        checks = r"""
+copyText = text => { copied = text; };
+const plain = "Hi <@123> & **you**\n\n[guide](<https://example.com/a.mp4>)\n" +
+  "See https://example.com/more for details\n<https://example.com/no-embed>";
+const clip = "https://cdn.discordapp.com/attachments/1/2/f.mp4?ex=example&is=x&hm=y&";
+const post = "https://vxtwitter.com/example/status/123456?s=20";
+function check(value, labels, expected) {
+  syncCopyButtons(1, value);
+  assert.deepEqual(buttons.map(b => b.textContent), labels);
+  assert.deepEqual(buttons.map(b => { b.click(); return copied; }), expected);
+}
+check(plain, ["Copy message 1"], [plain]);
+check(plain + "\r\n\r\n  " + clip + "  ", ["Copy text", "Copy URL"], [plain, clip]);
+check("edit\n" + post, ["Copy text", "Copy URL"], ["edit", post]);
+check(clip + "\n\nmiddle\n" + post + "\ntail",
+  ["Copy URL", "Copy text", "Copy URL", "Copy text"], [clip, "middle", post, "tail"]);
+check(post, ["Copy message 1"], [post]);
+check(msgOriginal(1), ["Copy message 1"], ["Original"]);
+assert.equal(VX_POST_RE.exec(post)[2], "123456");
+assert(!VX_POST_RE.test("https://example.com/vxtwitter.com/example/status/123456"));
+"""
+        result = subprocess.run(
+            [node], input=harness + script + checks, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_embedded_json_cannot_close_the_script_block(self):
         draft = "nasty </script><script>alert(1)</script> message\n"
         html = self.html_for(draft=draft, items=sample_items())
@@ -3016,6 +3059,37 @@ class ServeTests(unittest.TestCase):
             status, _body = self.post(url, {"messages": ["x"]}, token=token, path="nope")
         self.assertEqual(status, 404)
         self.assertEqual(self.record.read_text(encoding="utf-8"), SERVE_RECORD)
+
+    def test_preview_serves_only_referenced_post_videos_and_supports_seeking(self):
+        post = "https://vxtwitter.com/example/status/123456?s=20"
+        self.record.write_text(bu.replace_messages_block(SERVE_RECORD, ["See this\n\n" + post]))
+        media = self.run_dir / "media"
+        media.mkdir()
+        clip = media / "123456_preview.mp4"
+        clip.write_bytes(b"0123456789")
+        (media / "654321_1.mp4").write_bytes(b"other")
+        with self.running() as (_, url, _, _):
+            _, page, _ = self.get(url)
+            self.assertIn('"123456": "media/123456_preview.mp4"', page)
+            self.assertNotIn("654321_1.mp4", page)
+            self.assertIn(post, review_markup(page))
+            src = url + "media/" + clip.name
+            for byte_range, data in [("2-4", b"234"), ("8-", b"89"), ("-1", b"9")]:
+                req = urllib.request.Request(src, headers={"Range": "bytes=" + byte_range})
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.headers["Content-Type"], "video/mp4")
+                    self.assertEqual(response.read(), data)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(urllib.request.Request(src, headers={"Range": "bytes=10-"}))
+            self.assertEqual(caught.exception.code, 416)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.get(url + "media/654321_1.mp4")
+            self.assertEqual(caught.exception.code, 404)
+            self.record.write_text(SERVE_RECORD)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.get(src)
+            self.assertEqual(caught.exception.code, 404)
 
     def test_serve_refuses_a_run_folder_without_a_record(self):
         orphan = self.root / ".local" / "1999-01-01"

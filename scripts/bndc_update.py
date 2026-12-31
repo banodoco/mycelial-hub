@@ -2661,10 +2661,57 @@ class ReviewRequestHandler(http.server.BaseHTTPRequestHandler):
     # -- routes ------------------------------------------------------------- #
 
     def do_GET(self):  # noqa: N802 — stdlib naming
-        if urllib.parse.urlsplit(self.path).path in ("/", "/index.html", "/review.html"):
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ("/", "/index.html", "/review.html"):
             self._serve_page()
             return
+        if path.startswith("/media/"):
+            # Only serve a cached MP4 referenced by this draft. Never serve the
+            # run folder itself or use a client-supplied path to open a file.
+            draft = review.load_draft(self.run_dir, self.draft_path)
+            clips = review.cached_post_videos(self.run_dir, draft["messages"]) if draft else {}
+            for clip in clips.values():
+                if path == "/" + clip:
+                    self._serve_video(self.run_dir / clip)
+                    return
         self._send_text(404, "not found\n")
+
+    def _serve_video(self, clip: Path) -> None:
+        """Stream a single byte range so the browser can seek in a local preview."""
+        with clip.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end = 0, size - 1
+            requested = self.headers.get("Range")
+            if requested:
+                match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", requested)
+                if match and match[1]:
+                    start = int(match[1])
+                    if match[2]:
+                        end = min(int(match[2]), end)
+                elif match and match[2]:
+                    start = max(0, size - int(match[2]))
+                else:
+                    start = size
+                if start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+            remaining = end - start + 1
+            self.send_response(206 if requested else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(remaining))
+            if requested:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            stream.seek(start)
+            try:
+                while remaining and (chunk := stream.read(min(remaining, 64 * 1024))):
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # The player sought to another range or left the page.
 
     def do_POST(self):  # noqa: N802 — stdlib naming
         if urllib.parse.urlsplit(self.path).path == REVIEW_PATH:

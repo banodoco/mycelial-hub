@@ -94,8 +94,8 @@ default when he has already decided what the post is about.
    [Media quality rule](../../channels/bndc-updates.md#media-quality-rule) before accepting any downscaled copy.
    If a picked tool or workflow post only has a static thumbnail or text, check its thread replies and any
    linked GitHub `README` / `demo/` folder for a short before/after demo clip before drafting.
-5. `refresh` the staged message IDs and validate the draft, then hand Peter the rendered cards to
-   **Copy 1…N** and post himself:
+5. `refresh` the staged message IDs and validate the draft, then hand Peter the rendered cards
+   to copy and post in order. On a card with a clip, he pastes the text and URL separately.
 
    ```sh
    python3 scripts/bndc_update.py refresh <msg_id>
@@ -118,7 +118,7 @@ The agent leads first, then Peter builds.
    without live saving.
 3. Peter browses the shortlist and dictates his picks and commentary on top of it.
 4. Those picks flow into the **exact same** drafting core as Path A — steps 2 to 5 above: draft
-   `updates/<YYYY-MM-DD>.md`, render early, produce/stage visuals, `refresh` + `validate`, and Copy 1…N.
+   `updates/<YYYY-MM-DD>.md`, render early, produce/stage visuals, `refresh` + `validate`, then review the copy buttons.
 
 Either way, the drafting core is identical: draft → render early → stage visuals → refresh/validate → copy.
 
@@ -129,11 +129,21 @@ Either way, the drafting core is identical: draft → render early → stage vis
 - Use natural transitions ("First…", "And this by…", "And speaking of…"), not `**1 · <@ID>**` headings.
 - The paste-ready draft keeps the **real** mention (`<@USER_ID>`) at first mention and the natural short name
   (e.g. `WAS`) on repeats; only the committed exemplars redact it to `<@CREATOR_X>`.
-- Media URLs sit on their own line as live URLs in the draft; exemplars swap them for the durable message
-  permalink plus `[media: <filename>]`.
+- Keep a feature's text and media together in one card. Put each live media URL on its own line after the
+  text. The editor gives each bare URL a separate copy button. Inline links stay with the prose.
+  Exemplars swap media URLs for the durable message permalink plus `[media: <filename>]`.
 - Match the voice in the exemplars exactly; never corporate-smooth it.
 
 ### The review page (`review.html`)
+
+On a card with a clip, click **Copy text** and paste the text into Discord. Then click **Copy URL** and
+paste the URL as a separate message. Follow the numbered buttons in order if there are more parts.
+A check mark shows which parts you copied. Single-part cards keep **Copy message**.
+Saving, downloading and **Copy edited messages** keep each card intact.
+
+For a vxtwitter video, put the bare post URL on its own line. The editor previews the video and copies
+the original post link. If the stream is unavailable, the editor can use a video in the run's `media/`
+folder named `<status_id>_1.mp4` or a silent `<status_id>_preview.mp4`. Check playback and the copied link.
 
 `python3 scripts/bndc_update.py serve .local/<YYYY-MM-DD>` is the primary way to open it: a small stdlib
 server on `127.0.0.1` (never `0.0.0.0`, nothing uploaded) renders the page from disk and writes every card
@@ -144,10 +154,9 @@ pill in the draft bar reads `Live · edits save directly to updates/<YYYY-MM-DD>
 write turns it red). `Ctrl+C` stops it.
 
 Opened straight off disk (`scripts/review.py`, or `render` then `open review.html`), the same page runs over
-`file://` with no server: `Edit` writes your change to this browser's `localStorage` — keyed by the run *and*
-by the loaded draft's content hash, so re-rendering an updated record never resurrects stale edits — and
-`Copy message 1…N` copies your *edited* text straight to Discord. `Download YYYY-MM-DD.md` saves your edits
-in either mode; if you just post, next week's Step 0 (`close-last`) pulls the final posted text back into
+`file://` with no server. `Edit` writes your change to this browser's `localStorage`, keyed by the run *and*
+the loaded draft's content hash, so re-rendering an updated record never resurrects stale edits.
+`Download YYYY-MM-DD.md` saves your edits in either mode. Next week's Step 0 (`close-last`) pulls the final posted text into
 `updates/<date>.md` for you. Expired media shows an amber/red **Expired — run refresh-items** pill beside its
 caption link, so a dead player names its own fix.
 
